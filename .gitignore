@@ -1,0 +1,10 @@
+profile.toml
+*.local.toml
+*.qcow2
+*.iso
+*.fd
+*.save
+*.remmina
+domain.xml
+install.xml
+__pycache__/

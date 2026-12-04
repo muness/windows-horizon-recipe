@@ -1,0 +1,102 @@
+#!/usr/bin/python3
+"""Set the local Windows VM display size and verify it over VNC."""
+import json
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+
+def viewer_size(pid):
+    windows = subprocess.check_output(
+        ["xdotool", "search", "--onlyvisible", "--pid", pid], text=True, timeout=2)
+    for window in windows.splitlines():
+        geometry = subprocess.check_output(
+            ["xdotool", "getwindowgeometry", "--shell", window], text=True, timeout=2)
+        values = dict(line.split("=", 1) for line in geometry.splitlines() if "=" in line)
+        width, height = int(values["WIDTH"]), int(values["HEIGHT"])
+        if 640 <= width <= 8192 and 480 <= height <= 8192:
+            return width, height
+    raise ValueError("No usable TigerVNC window size")
+
+
+def laptop_only():
+    monitors = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"], timeout=2))
+    return len(monitors) == 1 and monitors[0]["name"].startswith("eDP-")
+
+
+def fit(port, size, retry, *, probe_only=False):
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as conn, conn.makefile("rb") as incoming:
+        if incoming.read(12) != b"RFB 003.008\n":
+            return False
+        conn.sendall(b"RFB 003.008\n")
+        count = incoming.read(1)
+        if not count or 1 not in incoming.read(count[0]):
+            return False
+        conn.sendall(b"\x01")
+        if incoming.read(4) != b"\0" * 4:
+            return False
+        conn.sendall(b"\x01")  # Share the desktop with the existing viewer.
+        header = incoming.read(24)
+        width, height = struct.unpack_from("!HH", header)
+        if (width, height) == size:
+            return True
+        if probe_only:
+            return False
+        incoming.read(struct.unpack_from("!I", header, 20)[0])
+
+        def request(width, height):
+            conn.sendall(struct.pack("!BBHHBBIHHHHI", 251, 0, width, height, 1, 0,
+                                     0, 0, 0, width, height, 0))
+
+        if retry:
+            # QEMU coalesces identical UI information even if Windows ignored
+            # the first resize event while its desktop was still starting.
+            request(size[0] - 2, size[1])
+            time.sleep(0.4)
+        request(*size)
+        return False
+
+
+def resize(target, port):
+    size = None
+    for attempt in range(5):
+        try:
+            if "x" in target:
+                width, height = map(int, target.split("x", 1))
+                if not (640 <= width <= 8192 and 480 <= height <= 8192):
+                    return 1
+                size = (width, height)
+            else:
+                size = viewer_size(target)
+            if fit(port, size, retry=attempt > 1):
+                return 0
+        except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError):
+            pass
+        time.sleep(2)
+    try:
+        return int(size is None or not fit(port, size, retry=False, probe_only=True))
+    except (OSError, struct.error):
+        return 1
+
+
+def main(target, display, *options):
+    match = re.fullmatch(r"127\.0\.0\.1:(\d{1,3})", display.strip())
+    if match is None:
+        return 1
+    port = 5900 + int(match[1])
+    # Older tray versions pass this flag. The viewer now handles recovery separately.
+    if options not in ((), ("--reconnect-remmina",)):
+        return 1
+    return resize(target, port)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--laptop-only"]:
+        try:
+            sys.exit(0 if laptop_only() else 1)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            sys.exit(1)
+    sys.exit(main(*sys.argv[1:]))

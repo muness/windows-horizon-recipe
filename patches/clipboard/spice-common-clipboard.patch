@@ -1,0 +1,16 @@
+diff --git a/common/agent.c b/common/agent.c
+index e7df786..1b67ba2 100644
+--- a/common/agent.c
++++ b/common/agent.c
+@@ -52,9 +52,9 @@ static const int agent_message_min_size[] =
+     sizeof(VDAgentClipboard), /* VD_AGENT_CLIPBOARD */
+     sizeof(VDAgentDisplayConfig), /* VD_AGENT_DISPLAY_CONFIG */
+     sizeof(VDAgentAnnounceCapabilities), /* VD_AGENT_ANNOUNCE_CAPABILITIES */
+-    sizeof(VDAgentClipboardGrab), /* VD_AGENT_CLIPBOARD_GRAB */
++    0, /* VD_AGENT_CLIPBOARD_GRAB may contain an empty type list. */
+     sizeof(VDAgentClipboardRequest), /* VD_AGENT_CLIPBOARD_REQUEST */
+-    sizeof(VDAgentClipboardRelease), /* VD_AGENT_CLIPBOARD_RELEASE */
++    0, /* VD_AGENT_CLIPBOARD_RELEASE has no payload without a selection. */
+     sizeof(VDAgentFileXferStartMessage), /* VD_AGENT_FILE_XFER_START */
+     sizeof(VDAgentFileXferStatusMessage), /* VD_AGENT_FILE_XFER_STATUS */
+     sizeof(VDAgentFileXferDataMessage), /* VD_AGENT_FILE_XFER_DATA */

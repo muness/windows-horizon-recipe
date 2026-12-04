@@ -1,0 +1,140 @@
+diff --git a/viogpu/viogpuap/GpuAdapter.cpp b/viogpu/viogpuap/GpuAdapter.cpp
+index 8e4624a..06bf600 100644
+--- a/viogpu/viogpuap/GpuAdapter.cpp
++++ b/viogpu/viogpuap/GpuAdapter.cpp
+@@ -43,8 +43,9 @@ void GpuAdapter::UpdateDisplayConfig(void)
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    UINT32 filter = QDC_ALL_PATHS;
++    UINT32 filter = QDC_ONLY_ACTIVE_PATHS;
+     ClearDisplayConfig();
++    m_PathIndex = UINT_MAX;
+ 
+     if (FAILED(HRESULT_FROM_WIN32(::GetDisplayConfigBufferSizes(filter,
+                                                                 &m_PathArrayElements,
+@@ -79,7 +80,7 @@ void GpuAdapter::UpdateDisplayConfig(void)
+             {
+                 if (wcscmp(m_DeviceName.c_str(), SourceName.viewGdiDeviceName) == 0)
+                 {
+-                    m_Index = PathIdx;
++                    m_PathIndex = PathIdx;
+                     break;
+                 }
+             }
+@@ -194,7 +195,7 @@ bool GpuAdapter::GetCurrentResolution(PVIOGPU_DISP_MODE mode)
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    DISPLAYCONFIG_MODE_INFO *pConfig = GetDisplayConfig(m_Index);
++    DISPLAYCONFIG_MODE_INFO *pConfig = GetDisplayConfig(m_PathIndex);
+     if (pConfig)
+     {
+         mode->XResolution = (USHORT)pConfig->sourceMode.width;
+@@ -236,16 +237,27 @@ bool GpuAdapter::SetResolution(PVIOGPU_DISP_MODE mode)
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    int ix = m_pDisplayPathInfo[m_Index].sourceInfo.modeInfoIdx;
+-    PrintMessage(L"%ws m_Index %d %d (%dx%d)\n", __FUNCTIONW__, m_Index, ix, mode->XResolution, mode->YResolution);
+-    m_pDisplayModeInfo[ix].sourceMode.width = mode->XResolution;
+-    m_pDisplayModeInfo[ix].sourceMode.height = mode->YResolution;
+-    SetDisplayConfig(m_PathArrayElements,
+-                     m_pDisplayPathInfo,
+-                     m_ModeInfoArrayElements,
+-                     m_pDisplayModeInfo,
+-                     SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+-    return true;
++    DISPLAYCONFIG_MODE_INFO *sourceMode = GetDisplayConfig(m_PathIndex);
++    if (!sourceMode || sourceMode->infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
++        !mode->XResolution || !mode->YResolution)
++    {
++        return false;
++    }
++    if (sourceMode->sourceMode.width == mode->XResolution &&
++        sourceMode->sourceMode.height == mode->YResolution)
++    {
++        return true;
++    }
++
++    sourceMode->sourceMode.width = mode->XResolution;
++    sourceMode->sourceMode.height = mode->YResolution;
++    LONG status = SetDisplayConfig(m_PathArrayElements,
++                                   m_pDisplayPathInfo,
++                                   m_ModeInfoArrayElements,
++                                   m_pDisplayModeInfo,
++                                   SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
++    PrintMessage(L"SetDisplayConfig (%dx%d): %ld\n", mode->XResolution, mode->YResolution, status);
++    return status == ERROR_SUCCESS;
+ }
+ 
+ void GpuAdapter::SyncResolution(void)
+diff --git a/viogpu/viogpuap/GpuAdapter.h b/viogpu/viogpuap/GpuAdapter.h
+index 9c3c50d..77570f9 100644
+--- a/viogpu/viogpuap/GpuAdapter.h
++++ b/viogpu/viogpuap/GpuAdapter.h
+@@ -92,6 +92,7 @@ class GpuAdapter
+     HDC m_hDC;
+     D3DKMT_HANDLE m_hAdapter;
+     ULONG m_Index;
++    UINT32 m_PathIndex = UINT_MAX;
+     UINT m_PathArrayElements;
+     UINT m_ModeInfoArrayElements;
+     DISPLAYCONFIG_PATH_INFO *m_pDisplayPathInfo;
+diff --git a/viogpu/viogpuap/GpuAdaptersMgr.cpp b/viogpu/viogpuap/GpuAdaptersMgr.cpp
+index 34111b6..e16d08a 100644
+--- a/viogpu/viogpuap/GpuAdaptersMgr.cpp
++++ b/viogpu/viogpuap/GpuAdaptersMgr.cpp
+@@ -33,12 +33,12 @@ void GpuAdaptersMgr::FindAdapters()
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    std::wstring id = TEXT("PCI\\VEN_1AF4&DEV_1050");
++    constexpr wchar_t virtioGpuId[] = L"PCI\\VEN_1AF4&DEV_1050";
+     DISPLAY_DEVICE adapter = {sizeof(DISPLAY_DEVICE)};
+-    DWORD adapterIndex = 0;
+-    while (FindDisplayDevice(&adapter, id, &adapterIndex))
++    for (DWORD index = 0; GetDisplayDevice(NULL, index, &adapter, 0); ++index)
+     {
+-        if (adapter.StateFlags & DISPLAY_DEVICE_ACTIVE)
++        if ((adapter.StateFlags & DISPLAY_DEVICE_ACTIVE) &&
++            !_wcsnicmp(adapter.DeviceID, virtioGpuId, ARRAYSIZE(virtioGpuId) - 1))
+         {
+             AddAdapter(adapter.DeviceName);
+         }
+@@ -52,23 +52,6 @@ BOOL GpuAdaptersMgr::GetDisplayDevice(LPCTSTR lpDevice, DWORD iDevNum, PDISPLAY_
+     return ::EnumDisplayDevices(lpDevice, iDevNum, lpDisplayDevice, dwFlags);
+ };
+ 
+-BOOL GpuAdaptersMgr::FindDisplayDevice(PDISPLAY_DEVICE lpDisplayDevice, std::wstring &name, PDWORD adapterIndex)
+-{
+-    PrintMessage(L"%ws\n", __FUNCTIONW__);
+-
+-    DWORD index = *adapterIndex;
+-    (*adapterIndex)++;
+-
+-    if (GetDisplayDevice(NULL, index, lpDisplayDevice, 0))
+-    {
+-        if (!name.empty() && !_wcsnicmp(lpDisplayDevice->DeviceID, name.c_str(), name.size()))
+-        {
+-            return TRUE;
+-        }
+-    }
+-    return FALSE;
+-}
+-
+ BOOL GpuAdaptersMgr::Init()
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+diff --git a/viogpu/viogpuap/GpuAdaptersMgr.h b/viogpu/viogpuap/GpuAdaptersMgr.h
+index 248f41d..5556505 100644
+--- a/viogpu/viogpuap/GpuAdaptersMgr.h
++++ b/viogpu/viogpuap/GpuAdaptersMgr.h
+@@ -62,7 +62,6 @@ class GpuAdaptersMgr
+ 
+   protected:
+     void FindAdapters();
+-    BOOL FindDisplayDevice(PDISPLAY_DEVICE lpDisplayDevice, std::wstring &name, PDWORD adapterIndex);
+     BOOL GetDisplayDevice(LPCTSTR lpDevice, DWORD iDevNum, PDISPLAY_DEVICE lpDisplayDevice, DWORD dwFlags);
+     void AddAdapter(const wchar_t *name);
+     void RemoveAllAdapters();

@@ -1,0 +1,100 @@
+<domain xmlns:qemu="http://libvirt.org/schemas/domain/qemu/1.0" type="kvm">
+  <name>DOMAIN</name>
+  <memory unit="KiB">8290304</memory>
+  <currentMemory unit="KiB">8290304</currentMemory>
+  <vcpu placement="static">4</vcpu>
+  <os>
+    <type arch="aarch64" machine="virt-11.2">hvm</type>
+    <loader readonly="yes" type="pflash" format="raw">FIRMWARE</loader>
+    <nvram format="raw">VARS</nvram>
+    <boot dev="hd" />
+  </os>
+  <features>
+    <acpi />
+    <gic version="3" />
+  </features>
+  <cpu mode="host-passthrough" check="none" />
+  <clock offset="localtime" />
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <devices>
+    <emulator>EMULATOR</emulator>
+    <controller type="usb" index="0" model="qemu-xhci">
+      <address type="pci" domain="0x0000" bus="0x02" slot="0x00" function="0x0" />
+    </controller>
+    <controller type="pci" index="0" model="pcie-root" />
+    <controller type="pci" index="1" model="pcie-root-port">
+      <model name="pcie-root-port" />
+      <target chassis="1" port="0x8" />
+      <address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x0" multifunction="on" />
+    </controller>
+    <controller type="pci" index="2" model="pcie-root-port">
+      <model name="pcie-root-port" />
+      <target chassis="2" port="0x9" />
+      <address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x1" />
+    </controller>
+    <controller type="pci" index="3" model="pcie-root-port">
+      <model name="pcie-root-port" />
+      <target chassis="3" port="0xa" />
+      <address type="pci" domain="0x0000" bus="0x00" slot="0x01" function="0x2" />
+    </controller>
+    <interface type="user">
+      <model type="virtio" />
+      <address type="pci" domain="0x0000" bus="0x01" slot="0x00" function="0x0" />
+    </interface>
+    <input type="tablet" bus="usb">
+      <address type="usb" bus="0" port="1" />
+    </input>
+    <input type="keyboard" bus="usb">
+      <address type="usb" bus="0" port="2" />
+    </input>
+    <tpm model="tpm-tis">
+      <backend type="emulator" version="2.0" />
+    </tpm>
+    <graphics type="vnc" port="-1" autoport="yes" listen="127.0.0.1">
+      <listen type="address" address="127.0.0.1" />
+    </graphics>
+    <audio id="1" type="none" />
+    <video>
+      <model type="virtio" heads="1" primary="yes" device="virtio-gpu">
+        <acceleration accel3d="yes" />
+      </model>
+      <address type="pci" domain="0x0000" bus="0x03" slot="0x00" function="0x0" />
+    </video>
+    <memballoon model="none" />
+  </devices>
+  <qemu:commandline>
+    <qemu:arg value="-drive" />
+    <qemu:arg value="if=none,id=win_disk,file=DISK,format=qcow2,discard=unmap,detect-zeroes=unmap" />
+    <qemu:arg value="-device" />
+    <qemu:arg value="nvme,drive=win_disk,serial=windisk,bootindex=1,bus=pcie.0,addr=0x10" />
+    <qemu:arg value="-device" />
+    <qemu:arg value="qemu-xhci,id=avusb,bus=pcie.0,addr=0x14" />
+    <qemu:arg value="-audiodev" />
+    <qemu:arg value="pipewire,id=winaudio" />
+    <qemu:arg value="-device" />
+    <qemu:arg value="intel-hda,id=winhda,bus=pcie.0,addr=0x15" />
+    <qemu:arg value="-device" />
+    <qemu:arg value="hda-duplex,id=winhdacodec,bus=winhda.0,audiodev=winaudio" />
+    <qemu:arg value="-videodev" />
+    <qemu:arg value="v4l2,id=cam,device=CAMERA" />
+    <qemu:arg value="-device" />
+    <qemu:arg value="usb-video,id=windows-camera,bus=avusb.0,videodev=cam,port=2" />
+    <qemu:arg value="-device" />
+    <qemu:arg value="virtio-serial-pci,id=clipserial,bus=pcie.0,addr=0x16" />
+    <qemu:arg value="-chardev" />
+    <qemu:arg value="qemu-vdagent,id=clipagent,clipboard=on,mouse=off" />
+    <qemu:arg value="-device" />
+    <qemu:arg value="virtserialport,chardev=clipagent,name=com.redhat.spice.0,bus=clipserial.0" />
+    <qemu:env name="XDG_RUNTIME_DIR" value="RUNTIME" />
+  </qemu:commandline>
+  <qemu:override>
+    <qemu:device alias="video0">
+      <qemu:frontend>
+        <qemu:property name="xres" type="unsigned" value="1920" />
+        <qemu:property name="yres" type="unsigned" value="1080" />
+      </qemu:frontend>
+    </qemu:device>
+  </qemu:override>
+</domain>

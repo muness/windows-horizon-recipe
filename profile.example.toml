@@ -1,0 +1,13 @@
+domain = "client-a-work"
+directory = "~/VMs/client-a-work"
+emulator = "/usr/bin/qemu-system-aarch64"
+machine = "virt-11.2"
+firmware = "/usr/share/edk2/aarch64/QEMU_EFI.fd"
+vars_template = "/usr/share/edk2/aarch64/QEMU_VARS.fd"
+windows_iso = "~/Downloads/Windows11_Arm64.iso"
+drivers_iso = "~/Downloads/virtio-win.iso"
+# Empty uses PipeWire defaults. Set these to node.name from wpctl inspect.
+input = ""
+output = ""
+# Set to a V4L2 capture device only with the usb-video capable QEMU build.
+camera = ""

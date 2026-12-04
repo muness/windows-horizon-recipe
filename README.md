@@ -1,0 +1,66 @@
+# Windows ARM workstation for Horizon
+
+Run one Windows 11 ARM VM per client on an ARM64 Linux KVM host. Cisco Secure Client, Omnissa Horizon Client and the Zoom VDI endpoint plugin run inside Windows. The host supplies PipeWire audio, an optional camera and a local Remmina console. Set the VPN gateway and Horizon broker inside each guest using that client’s onboarding instructions.
+
+## Build a new client VM
+
+1. On the host, install libvirt with its session QEMU driver, ARM64 QEMU with KVM, PipeWire and VNC support, qemu-img, swtpm, AArch64 EDK2 firmware, Remmina with its VNC plugin, Python 3.11+ and the Python GObject/AT-SPI bindings. The reconnect helper uses the desktop user’s systemd and accessibility buses. Verify access with `virsh -c qemu:///session list` and check that `/dev/kvm` is accessible to your user.
+2. Obtain Windows 11 ARM64 installation media, an appropriate Windows license and a driver ISO containing **signed ARM64** NetKVM and VirtIO GPU drivers. Check the architecture inside your ISO. The Windows installer uses its built-in NVMe storage driver. [Microsoft ARM64 installation media](https://www.microsoft.com/software-download/windows11arm64) · [VirtIO Windows ARM64 driver manifest](https://github.com/virtio-win/kvm-guest-drivers-windows/blob/master/win11_arm64.ddf)
+3. Copy `profile.example.toml` to `profile.toml`. Choose a fresh VM name and directory. Set the executable, firmware code, matching blank VARS template and ISO paths for this host. Check the machine version against `qemu-system-aarch64 -machine help`. Start with default audio and an empty camera setting, or build the camera-enabled QEMU below.
+4. From the repository run the following. Substitute your configured domain name for `client-a-work` in the virsh commands. `prepare` creates a fresh UUID, private directory, firmware variables and a sparse 100 GiB disk. The Windows ISO has first boot priority during installation.
+
+   ```sh
+   ./recipe prepare
+   ./recipe render --install-media > install.xml
+   virsh -c qemu:///session define --validate install.xml
+   virsh -c qemu:///session start client-a-work
+   ./recipe view
+   ```
+
+5. Boot the installer, install Windows to the NVMe disk and load the ARM64 NetKVM driver when Windows requests networking. On subsequent installation reboots allow Windows to boot from disk. Once installed, shut Windows down normally, then remove both install ISOs from the definition and start the same disk again.
+
+   ```sh
+   ./recipe render > domain.xml
+   virsh -c qemu:///session define --validate domain.xml
+   virsh -c qemu:///session start client-a-work
+   ./recipe view
+   ```
+
+6. Install the signed ARM64 VirtIO display driver and its Windows resize service. Stage the files from the driver ISO before ejecting it, or use a separate driver ISO later. From an elevated Windows shell, `pnputil /add-driver X:\path\to\ARM64\*.inf /subdirs /install` installs drivers from your staged directory. Verify the GPU in Device Manager and the resize service with `Get-Service vgpusrv`. See the helper build notes below if display changes do not stick.
+7. Install the client-provided **Windows ARM64 Cisco VPN**, **Windows Horizon Client** and **compatible Zoom VDI Universal Plugin for Windows ARM64**. Configure the assigned gateway and broker and enroll MFA through that client. Start Cisco, authenticate, open Horizon, then check Zoom inside the remote desktop under **Settings → Statistics → VDI**. A connected plugin confirms the endpoint and remote Zoom desktop paired. [Zoom’s VDI statistics guide](https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0066789)
+
+## Daily operation
+
+Start the domain and run `./recipe view`. Remmina opens immediately on the loopback VNC port assigned by libvirt. The helper watches the selected tab for VNC disconnect errors and invokes Reconnect while the domain is running. Change guest resolution with `./recipe resize --size 2560x1600`. This sends a shared VNC desktop-size request. Close Remmina to leave Windows running, or use Windows Shut down. Each command accepts `--profile NAME.local.toml` for additional clients.
+
+**Cold boot.** The reference Windows guest repeatedly logged Kernel-Boot event 29, failed Fast Startup, and took about 82 seconds to reach kernel boot. Turning Fast Startup off and setting the firmware menu timeout to zero brought the next observed startup down to a few seconds. For that symptom, run the following from elevated Windows PowerShell. The registry change disables hybrid shutdown and leaves hibernation available.
+
+```powershell
+Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' HiberbootEnabled 0
+bcdedit /set '{fwbootmgr}' timeout 0
+```
+
+**Sound.** HDA duplex provides Windows Speakers and Line In. Pick Linux PipeWire nodes in the profile if you need a fixed microphone or sink. Verify a Windows test sound and a microphone recording before testing a remote call. Moving to another dock can change node names.
+
+**Camera.** To reproduce the tested QEMU build, clone `https://github.com/steelbrain/qemu-reims-vgpu`, check out `d9f7889ea4c3615377a4c4d36d79a43dcc5cfa29`, and apply `patches/camera/qemu-usb-video.patch` from this repo. In an empty build directory inside that checkout run:
+
+```sh
+../configure --target-list=aarch64-softmmu --enable-kvm --enable-pvg --enable-gnutls --enable-vnc --disable-docs --disable-werror
+ninja qemu-system-aarch64
+./qemu-system-aarch64 -device help | grep usb-video
+./qemu-system-aarch64 -audiodev help
+```
+
+The reference host used this custom build on Asahi Linux. Check for the PipeWire backend. Set `emulator` to the resulting executable. Set `camera` to a verified V4L2 capture device (physical camera or running virtual camera producer). On the reference host BlurCam produced frames on a v4l2loopback device. Verify the label and supported formats with `v4l2-ctl -d DEVICE --all`; device numbers can change across boots. The guest webcam uses USB port 2. With Windows powered off, render and redefine the domain to apply hardware changes. In Windows camera settings, confirm the preview moves before testing Horizon or Zoom.
+
+**Saving a signed-in session.** HDA supports disk save/restore. The custom QEMU webcam crashed the VM when Windows opened a camera carried through a restore. The verified sequence booted without the USB webcam frontend, saved the signed-in VM to a private file, restored it, then hot-added the frontend to its V4L2 backend on port 2. That trial took 2.86 s to save and 2.40 s to restore. This recipe provides cold start as its normal workflow. Avoid a generic managed save with the webcam attached. A VM memory image is single-use once the writable guest disk advances and contains signed-in session data.
+
+## Rebuilding the Windows helpers
+
+The reference host needed a patched display helper to select the active VirtIO adapter. Apply `patches/display/virtio-display-resize.patch` to `https://github.com/virtio-win/kvm-guest-drivers-windows` at `47e330f26153619255c3190c6aa8810cd9e7b7fd`. From a separate empty output directory, run the corresponding `build.sh /path/to/xwin/splat /path/to/source` using clang-cl, lld-link and the ARM64 Windows SDK/CRT. Keep the matching original service EXE and signed kernel driver. Stop the resize service, back up its installed viogpuap.exe, replace that helper and restart the service.
+
+Optional guest clipboard support uses the virtio serial driver and a guest clipboard agent. The reference build used `https://github.com/eshtek/vd_agent` at `ee66f6acef4fd3cdc031a924da1eee89fa15725a` with submodules initialized. Apply `patches/clipboard/spice-common-clipboard.patch` inside its spice-common submodule, then use the clipboard build.sh with the same argument convention. This is host-to-Windows clipboard. Horizon clipboard permissions are controlled by the client.
+
+## Validation scope
+
+The reference machine exercised cold boot, HDA input and output, webcam capture after hot attachment, live resize and automatic Remmina reconnect. The portable template is derived from its inactive libvirt XML. This repository excludes guest disks, firmware variables, TPM state, keys, client installers and connection details. Supply your own media, MFA, drivers and client-authorized software. A clean Windows installation from this generalized recipe is a separate validation step.

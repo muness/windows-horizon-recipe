@@ -1,0 +1,4648 @@
+diff --git a/hw/core/qdev-properties-system.c b/hw/core/qdev-properties-system.c
+index 5bfdfe1ab9..2303b755b4 100644
+--- a/hw/core/qdev-properties-system.c
++++ b/hw/core/qdev-properties-system.c
+@@ -37,6 +37,7 @@
+ #include "hw/pci/pcie.h"
+ #include "hw/i386/x86.h"
+ #include "util/block-helpers.h"
++#include "video/video.h"
+ 
+ static bool check_prop_still_unset(Object *obj, const char *name,
+                                    const void *old_val, const char *new_val,
+@@ -1369,3 +1370,54 @@ const PropertyInfo qdev_prop_virtio_gpu_output_list = {
+     .set = set_virtio_gpu_output_list,
+     .release = release_virtio_gpu_output_list,
+ };
++
++
++/* --- videodev --- */
++static void get_videodev(Object *obj, Visitor *v, const char* name,
++                         void *opaque, Error **errp)
++{
++    Property *prop = opaque;
++    Videodev *video = *(Videodev **)object_field_prop_ptr(obj, prop);
++    char *p = g_strdup(qemu_videodev_get_id(video));
++
++    visit_type_str(v, name, &p, errp);
++    g_free(p);
++}
++
++static void set_videodev(Object *obj, Visitor *v, const char* name,
++                         void *opaque, Error **errp)
++{
++    Property *prop = opaque;
++    void **ptr = object_field_prop_ptr(obj, prop);
++    Error *local_err = NULL;
++    g_autofree char *str = NULL;
++    Videodev *video;
++
++    if (!visit_type_str(v, name, &str, &local_err)) {
++        goto error;
++    }
++
++    video = qemu_videodev_by_id(str, &local_err);
++    if (local_err) {
++        goto error;
++    }
++
++    qemu_videodev_register(video, &local_err);
++    if (local_err) {
++        goto error;
++    }
++
++    *ptr = video;
++    return;
++
++error:
++    error_propagate(errp, local_err);
++}
++
++const PropertyInfo qdev_prop_videodev = {
++    .type = "str",
++    .description = "ID of an videodev to use as a backend",
++    /* release done on shutdown */
++    .get = get_videodev,
++    .set = set_videodev,
++};
+diff --git a/hw/usb/Kconfig b/hw/usb/Kconfig
+index afe8352f08..e596ba9533 100644
+--- a/hw/usb/Kconfig
++++ b/hw/usb/Kconfig
+@@ -155,3 +155,8 @@ config USB_CHIPIDEA
+ config ASPEED_UDC
+     bool
+     select USB
++
++config USB_VIDEO
++    bool
++    default y
++    depends on USB
+diff --git a/hw/usb/dev-video.c b/hw/usb/dev-video.c
+new file mode 100644
+index 0000000000..efc89100e7
+--- /dev/null
++++ b/hw/usb/dev-video.c
+@@ -0,0 +1,1295 @@
++/*
++ * UVC Device emulation, base on UVC specification 1.5
++ *
++ * Copyright 2024 9elements GmbH
++ * Copyright 2021 Bytedance, Inc.
++ *
++ * Authors:
++ *   David Milosevic <david.milosevic@9elements.com>
++ *   Marcello Sylvester Bauer <marcello.bauer@9elements.com>
++ *   zhenwei pi <pizhenwei@bytedance.com>
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "hw/usb/usb.h"
++#include "hw/usb/video.h"
++#include "hw/core/qdev-properties.h"
++#include "qapi/error.h"
++#include "qapi/qmp/qerror.h"
++#include "video/video.h"
++
++#include "desc.h"
++#include "trace.h"
++
++enum AttributeIndex {
++    ATTRIBUTE_DEF,
++    ATTRIBUTE_MIN,
++    ATTRIBUTE_MAX,
++    ATTRIBUTE_CUR,
++    ATTRIBUTE_RES,
++    ATTRIBUTE_ALL
++};
++
++enum video_desc_iface_idx {
++    VC = 0,
++    VS0,
++    VS1,
++    USB_VIDEO_IFACE_COUNT
++};
++
++typedef struct USBVideoControlStats {
++    VideoControlStatus status;
++    uint8_t size; /* value size in bytes */
++    QTAILQ_ENTRY(USBVideoControlStats) list;
++} USBVideoControlStats;
++
++typedef struct USBVideoControlInfo {
++    uint8_t selector;
++    uint8_t caps;
++    uint8_t size;
++    uint32_t value[ATTRIBUTE_ALL]; /* stored in le32 */
++} USBVideoControlInfo;
++
++struct USBVideoState {
++    /* qemu interfaces */
++    USBDevice dev;
++    Videodev *video;
++
++    /* UVC control */
++    int altset;
++    bool fid;
++    uint8_t error;
++    uint8_t streaming_error;
++    USBVideoControlInfo pu_attrs[PU_MAX];
++    QTAILQ_HEAD(, USBVideoControlStats) control_status;
++
++    /* video streaming control */
++    uint8_t vsc_info;
++    uint16_t vsc_len;
++    VideoStreamingControl vsc_attrs[ATTRIBUTE_ALL];
++};
++
++#define TYPE_USB_VIDEO "usb-video"
++OBJECT_DECLARE_SIMPLE_TYPE(USBVideoState, USB_VIDEO)
++
++#define USBVIDEO_VENDOR_NUM     0x46f4 /* CRC16() of "QEMU" */
++#define USBVIDEO_PRODUCT_NUM    0x0001
++
++/* Interface IDs */
++#define IF_CONTROL   0x0
++#define IF_STREAMING 0x1
++
++/* Endpoint IDs */
++#define EP_CONTROL   0x1
++#define EP_STREAMING 0x2
++
++/* Terminal and Unit IDs */
++#define INPUT_TERMINAL  0x1
++#define OUTPUT_TERMINAL 0x2
++
++/* Alternate Settings */
++#define ALTSET_OFF       0x0
++#define ALTSET_STREAMING 0x1
++
++/* XU IDs */
++#define SELECTOR_UNIT   0x4
++#define PROCESSING_UNIT 0x5
++#define ENCODING_UNIT   0x6
++
++enum usb_video_strings {
++    STR_NULL,
++    STR_MANUFACTURER,
++    STR_PRODUCT,
++    STR_SERIALNUMBER,
++    STR_CONFIG,
++    STR_INTERFACE_ASSOCIATION,
++    STR_VIDEO_CONTROL,
++    STR_INPUT_TERMINAL,
++    STR_SELECTOR_UNIT,
++    STR_PROCESSING_UNIT,
++    STR_OUTPUT_TERMINAL,
++    STR_VIDEO_STREAMING,
++    STR_VIDEO_STREAMING_ALTERNATE1,
++};
++
++static const USBDescStrings usb_video_stringtable = {
++    [STR_MANUFACTURER]               = "QEMU",
++    [STR_PRODUCT]                    = "QEMU USB Video",
++    [STR_SERIALNUMBER]               = "1",
++    [STR_CONFIG]                     = "Video Configuration",
++    [STR_INTERFACE_ASSOCIATION]      = "Integrated Camera",
++    [STR_VIDEO_CONTROL]              = "Video Control",
++    [STR_INPUT_TERMINAL]             = "Video Input Terminal",
++    [STR_SELECTOR_UNIT]              = "Video Selector Unit",
++    [STR_PROCESSING_UNIT]            = "Video Processing Unit",
++    [STR_OUTPUT_TERMINAL]            = "Video Output Terminal",
++    [STR_VIDEO_STREAMING]            = "Video Streaming",
++    [STR_VIDEO_STREAMING_ALTERNATE1] = "Video Streaming Alternate Setting 1",
++};
++
++#define U16(x) ((x) & 0xff), (((x) >> 8) & 0xff)
++#define U24(x) U16(x), (((x) >> 16) & 0xff)
++#define U32(x) U24(x), (((x) >> 24) & 0xff)
++
++#define REQ_TO_ATTR(req, idx)  \
++    switch (req) {             \
++    case SET_CUR:              \
++    case GET_CUR:              \
++        idx = ATTRIBUTE_CUR;   \
++        break;                 \
++    case GET_MIN:              \
++        idx = ATTRIBUTE_MIN;   \
++        break;                 \
++    case GET_MAX:              \
++        idx = ATTRIBUTE_MAX;   \
++        break;                 \
++    case GET_RES:              \
++        idx = ATTRIBUTE_RES;   \
++        break;                 \
++    case GET_DEF:              \
++        idx = ATTRIBUTE_DEF;   \
++        break;                 \
++    default:                   \
++        idx = -1;              \
++        break;                 \
++    }
++
++#define handle_get_control(attrs, req, cs, length, data, ret)                \
++    do {                                                                     \
++        if (!attrs[cs].selector) {                                           \
++            break;                                                           \
++        }                                                                    \
++        if ((req == GET_INFO) && (length >= 1)) {                            \
++            *((uint8_t *)data) = attrs[cs].caps;                             \
++            ret = 1;                                                         \
++        } else if ((req == GET_LEN) && (length >= 2)) {                      \
++            *((uint16_t *)data) = cpu_to_le16(attrs[cs].size);               \
++            ret = 2;                                                         \
++        } else {                                                             \
++            int idx = -1;                                                    \
++            int len = MIN(length, sizeof(attrs[cs].size));                   \
++            REQ_TO_ATTR(req, idx);                                           \
++            if (idx >= 0) {                                                  \
++                memcpy(data, &attrs[cs].value[idx], len);                    \
++                ret = length;                                                \
++            }                                                                \
++        }                                                                    \
++    } while (0)
++
++#define handle_get_streaming(s, req, cs, length, data, ret)                  \
++    do {                                                                     \
++        if ((req == GET_INFO) && (length >= 1)) {                            \
++            *((uint8_t *)data) = s->cs##_len;                                \
++            ret = 1;                                                         \
++        } else if ((req == GET_LEN) && (length >= 2)) {                      \
++            *((uint16_t *)data) = cpu_to_le16(s->cs##_len);                  \
++            ret = 2;                                                         \
++        } else {                                                             \
++            int idx = -1;                                                    \
++            int len = MIN(length, sizeof(s->cs##_attrs[0]));                 \
++            REQ_TO_ATTR(req, idx);                                           \
++            if (idx >= 0) {                                                  \
++                memcpy(data, s->cs##_attrs + idx, len);                      \
++                ret = length;                                                \
++            }                                                                \
++        }                                                                    \
++    } while (0)
++
++static const USBDescIfaceAssoc desc_if_groups[] = {
++    {
++        .bFirstInterface = IF_CONTROL,
++        .bInterfaceCount = 2,
++        .bFunctionClass = USB_CLASS_VIDEO,
++        .bFunctionSubClass = SC_VIDEO_INTERFACE_COLLECTION,
++        .bFunctionProtocol = PC_PROTOCOL_UNDEFINED,
++        .iFunction = STR_INTERFACE_ASSOCIATION
++    },
++};
++
++static const USBDescOther vc_iface_descs[] = {
++    {
++        /* Class-specific VS Interface Input Header Descriptor */
++        .data = (uint8_t[]) {
++            0x0D,                    /*  u8  bLength */
++            CS_INTERFACE,            /*  u8  bDescriptorType */
++            VC_HEADER,               /*  u8  bDescriptorSubtype */
++            U16(0x0110),             /* u16  bcdADC */
++            U16(0x003b),             /* u16  wTotalLength */
++            U32(0x005B8D80),         /* u32  dwClockFrequency */
++            0x01,                    /*  u8  bInCollection */
++            0x01,                    /*  u8  baInterfaceNr */
++        }
++    },
++    {
++        /* Input Terminal Descriptor (Camera) */
++        .data = (uint8_t[]) {
++            0x11,                    /*  u8  bLength */
++            CS_INTERFACE,            /*  u8  bDescriptorType */
++            VC_INPUT_TERMINAL,       /*  u8  bDescriptorSubtype */
++            INPUT_TERMINAL,          /*  u8  bTerminalID */
++            U16(ITT_CAMERA),         /* u16  wTerminalType */
++            0x00,                    /*  u8  bAssocTerminal */
++            STR_INPUT_TERMINAL,      /*  u8  iTerminal */
++            U16(0x0000),             /* u16  wObjectiveFocalLengthMin */
++            U16(0x0000),             /* u16  wObjectiveFocalLengthMax */
++            U16(0x0000),             /* u16  wOcularFocalLength */
++            0x02,                    /*  u8  bControlSize */
++            U16(0x0000),             /* u16  bmControls */
++        }
++    },
++    {
++        /* Output Terminal Descriptor */
++        .data = (uint8_t[]) {
++            0x09,                    /*  u8  bLength */
++            CS_INTERFACE,            /*  u8  bDescriptorType */
++            VC_OUTPUT_TERMINAL,      /*  u8  bDescriptorSubtype */
++            OUTPUT_TERMINAL,         /*  u8  bTerminalID */
++            U16(TT_STREAMING),       /* u16  wTerminalType */
++            0x00,                    /*  u8  bAssocTerminal */
++            PROCESSING_UNIT,         /*  u8  bSourceID */
++            STR_OUTPUT_TERMINAL,     /*  u8  iTerminal */
++        }
++    },
++    {
++        /* Selector Unit Descriptor */
++        .data = (uint8_t[]) {
++            0x07,                    /*  u8  bLength */
++            CS_INTERFACE,            /*  u8  bDescriptorType */
++            VC_SELECTOR_UNIT,        /*  u8  bDescriptorSubtype */
++            SELECTOR_UNIT,           /*  u8  bUnitID */
++            1,                       /*  u8  bNrInPins */
++            INPUT_TERMINAL,          /*  u8  baSourceID(1) */
++            STR_SELECTOR_UNIT,       /*  u8  iSelector */
++        }
++    },
++    {
++        /* Processing Unit Descriptor */
++        .data = (uint8_t[]) {
++            0x0d,                    /*  u8  bLength */
++            CS_INTERFACE,            /*  u8  bDescriptorType */
++            VC_PROCESSING_UNIT,      /*  u8  bDescriptorSubtype */
++            PROCESSING_UNIT,         /*  u8  bUnitID */
++            SELECTOR_UNIT,           /*  u8  bSourceID */
++            U16(0x0000),             /* u16  wMaxMultiplier */
++            0x03,                    /*  u8  bControlSize */
++            U24(0x000000),           /* u24  bmControls */
++            STR_PROCESSING_UNIT,     /*  u8  iProcessing */
++            0x00,                    /*  u8  bmVideoStandards */
++        }
++    }
++};
++
++static const USBDescEndpoint vc_iface_eps[] = {
++    {
++        .bEndpointAddress = USB_DIR_IN | EP_CONTROL,
++        .bmAttributes     = USB_ENDPOINT_XFER_INT,
++        .wMaxPacketSize   = 0x40,
++        .bInterval        = 0x20,
++    },
++};
++
++static const USBDescEndpoint vs_iface_eps[] = {
++    {
++        .bEndpointAddress = USB_DIR_IN | EP_STREAMING,
++        .bmAttributes     = 0x05,
++        .wMaxPacketSize   = 1024,
++        .bInterval        = 0x1,
++    },
++};
++
++#define VS_HEADER_LEN                  0xe
++#define VS_FORMAT_UNCOMPRESSED_LEN     0x1b
++#define VS_FRAME_MIN_LEN 0x1a
++#define VS_FRAME_SIZE(n)  (VS_FRAME_MIN_LEN+4*(n))
++
++static VideoControlType usb_video_pu_control_type_to_qemu(uint8_t cs)
++{
++    switch (cs) {
++    case PU_BRIGHTNESS_CONTROL:
++        return VideoControlTypeBrightness;
++    case PU_CONTRAST_CONTROL:
++        return VideoControlTypeContrast;
++    case PU_GAIN_CONTROL:
++        return VideoControlTypeGain;
++    case PU_GAMMA_CONTROL:
++        return VideoControlTypeGamma;
++    case PU_HUE_CONTROL:
++        return VideoControlTypeHue;
++    case PU_HUE_AUTO_CONTROL:
++        return VideoControlTypeHueAuto;
++    case PU_SATURATION_CONTROL:
++        return VideoControlTypeSaturation;
++    case PU_SHARPNESS_CONTROL:
++        return VideoControlTypeSharpness;
++    case PU_WHITE_BALANCE_TEMPERATURE_CONTROL:
++        return VideoControlTypeWhiteBalanceTemperature;
++    }
++
++    return VideoControlTypeMax;
++}
++
++static int usb_video_pu_control_bits(VideoControlType type)
++{
++    switch ((int) type) {
++    case VideoControlTypeBrightness:
++        return PU_CONTRL_BRIGHTNESS;
++    case VideoControlTypeContrast:
++        return PU_CONTRL_CONTRAST;
++    case VideoControlTypeGain:
++        return PU_CONTRL_GAIN;
++    case VideoControlTypeGamma:
++        return PU_CONTRL_GAMMA;
++    case VideoControlTypeHue:
++        return PU_CONTRL_HUE;
++    case VideoControlTypeHueAuto:
++        return PU_CONTRL_HUE_AUTO;
++    case VideoControlTypeSaturation:
++        return PU_CONTRL_SATURATION;
++    case VideoControlTypeSharpness:
++        return PU_CONTRL_SHARPNESS;
++    case VideoControlTypeWhiteBalanceTemperature:
++        return PU_CONTRL_WHITE_BALANCE_TEMPERATURE;
++    }
++
++    return 0;
++}
++
++static int usb_video_pu_control_type(VideoControlType type, uint8_t *size)
++{
++    switch ((int)type) {
++    case VideoControlTypeBrightness:
++        *size = 2;
++        return PU_BRIGHTNESS_CONTROL;
++    case VideoControlTypeContrast:
++        *size = 2;
++        return PU_CONTRAST_CONTROL;
++    case VideoControlTypeGain:
++        *size = 2;
++        return PU_GAIN_CONTROL;
++    case VideoControlTypeGamma:
++        *size = 2;
++        return PU_GAMMA_CONTROL;
++    case VideoControlTypeHue:
++        *size = 2;
++        return PU_HUE_CONTROL;
++    case VideoControlTypeHueAuto:
++        *size = 1;
++        return PU_HUE_AUTO_CONTROL;
++    case VideoControlTypeSaturation:
++        *size = 2;
++        return PU_SATURATION_CONTROL;
++    case VideoControlTypeSharpness:
++        *size = 2;
++        return PU_SHARPNESS_CONTROL;
++    case VideoControlTypeWhiteBalanceTemperature:
++        *size = 2;
++        return PU_WHITE_BALANCE_TEMPERATURE_CONTROL;
++    }
++
++    return PU_CONTROL_UNDEFINED;
++}
++
++static void usb_video_add_vs_header(USBDescOther *header, uint16_t wTotalLength,
++                                    uint8_t formats)
++{
++    uint8_t *data;
++    /* Class-specific VS Header Descriptor (Input) */
++    uint8_t header_data[] = {
++        VS_HEADER_LEN + formats - 1, /* u8 bLength */
++        CS_INTERFACE,               /*  u8  bDescriptorType */
++        VS_INPUT_HEADER,            /*  u8  bDescriptorSubtype */
++        formats,                    /*  u8  bNumFormats */
++        U16(wTotalLength),          /* u16  wTotalLength */
++        USB_DIR_IN | EP_STREAMING,  /*  u8  bEndPointAddress */
++        0x00,                       /*  u8  bmInfo */
++        OUTPUT_TERMINAL,            /*  u8  bTerminalLink */
++        0x01,                       /*  u8  bStillCaptureMethod */
++        0x01,                       /*  u8  bTriggerSupport */
++        0x00,                       /*  u8  bTriggerUsage */
++        0x01,                       /*  u8  bControlSize */
++        0x00,                       /*  u8  bmaControls */
++    };
++
++    header->length = header_data[0];
++    data = g_malloc0(header->length);
++    memcpy(data, header_data, sizeof(header_data));
++    header->data = data;
++}
++
++static uint8_t usb_video_pixfmt_to_vsfmt(uint32_t pixfmt)
++{
++    switch (pixfmt) {
++    case QEMU_VIDEO_PIX_FMT_YUYV:
++    case QEMU_VIDEO_PIX_FMT_NV12:
++        return VS_FORMAT_UNCOMPRESSED;
++    case QEMU_VIDEO_PIX_FMT_MJPEG:
++        return VS_FORMAT_MJPEG;
++    }
++
++    return VS_UNDEFINED;
++}
++
++static void usb_video_add_vs_frame(USBDescIface *iface, VideoFramesize *frmsz, uint32_t pixfmt,
++                                   int frame_index, int *len)
++{
++    USBDescOther *desc;
++    uint8_t *data, bLength = VS_FRAME_SIZE(frmsz->nframerate);
++    uint16_t wWidth = frmsz->width;
++    uint16_t wHeight = frmsz->height;
++    uint8_t bDescriptorSubtype = pixfmt == QEMU_VIDEO_PIX_FMT_MJPEG ?
++        VS_FRAME_MJPEG : VS_FRAME_UNCOMPRESSED;
++    uint32_t frame_size = (uint32_t)wWidth * wHeight *
++                          (pixfmt == QEMU_VIDEO_PIX_FMT_NV12 ? 3 : 4) / 2;
++    uint32_t default_interval = frmsz->nframerate ?
++        10000000ULL * frmsz->framerates[0].numerator /
++        frmsz->framerates[0].denominator : 1000000;
++    int i;
++    uint32_t *ival;
++    VideoFramerate frmival;
++    uint8_t bFrameIntervalType = frmsz->nframerate;
++
++    /* Class-specific VS Frame Descriptor */
++    uint8_t frame_data[] = {
++        bLength,                    /*  u8  bLength */
++        CS_INTERFACE,               /*  u8  bDescriptorType */
++        bDescriptorSubtype,         /*  u8  bDescriptorSubtype */
++        frame_index,                /*  u8  bFrameIndex */
++        0x03,                       /*  u8  bmCapabilities */
++        U16(wWidth),                /* u16  wWidth */
++        U16(wHeight),               /* u16  wHeight */
++        U32(442368000),             /* u32  dwMinBitRate */
++        U32(442368000),             /* u32  dwMaxBitRate */
++        // XXX
++        U32(frame_size),            /* u32 dwMaxVideoFrameBufSize */
++        // XXX
++        U32(default_interval),      /* u32 dwDefaultFrameInterval */
++        bFrameIntervalType,         /*  u8  bFrameIntervalType */
++    };
++
++    iface->ndesc++;
++    iface->descs = g_realloc(iface->descs,
++                             iface->ndesc * sizeof(USBDescOther));
++    desc = &iface->descs[iface->ndesc - 1];
++    desc->length = frame_data[0];
++    data = g_malloc0(frame_data[0]);
++    memcpy(data, frame_data, VS_FRAME_MIN_LEN);
++    desc->data = data;
++    *len += desc->length;
++
++    for (i = 0; i < bFrameIntervalType; i++) {
++        frmival = frmsz->framerates[i];
++        ival = (uint32_t *)((void*)data + VS_FRAME_MIN_LEN + 4 * i);
++        *ival = cpu_to_le32(10000000 * frmival.numerator / frmival.denominator);
++    }
++}
++
++static void usb_video_add_vs_format(USBDescIface *iface, VideoMode *mode, int format_index, int *len)
++{
++    int i;
++    USBDescOther *desc;
++    uint8_t *data, *format_data;
++    uint8_t bDescriptorSubtype = usb_video_pixfmt_to_vsfmt(mode->pixelformat);
++    uint8_t bNumFrameDescriptors = mode->nframesize;
++
++    uint8_t yuyv_fmt[] = {
++        VS_FORMAT_UNCOMPRESSED_LEN, /*  u8  bLength */
++        CS_INTERFACE,               /*  u8  bDescriptorType */
++        bDescriptorSubtype,         /*  u8  bDescriptorSubtype */
++        format_index,               /*  u8  bFormatIndex */
++        bNumFrameDescriptors,       /*  u8  bNumFrameDescriptors */
++        /* guidFormat */
++        'Y',  'U',  'Y',  '2', 0x00, 0x00, 0x10, 0x00,
++        0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
++        0x10,                       /*  u8  bBitsPerPixel */
++        0x01,                       /*  u8  bDefaultFrameIndex */
++        0x00,                       /*  u8  bAspectRatioX */
++        0x00,                       /*  u8  bAspectRatioY */
++        0x00,                       /*  u8  bmInterlaceFlags */
++        0x00,                       /*  u8  bCopyProtect */
++    };
++
++    uint8_t nv12_fmt[] = {
++        VS_FORMAT_UNCOMPRESSED_LEN, /*  u8  bLength */
++        CS_INTERFACE,               /*  u8  bDescriptorType */
++        bDescriptorSubtype,         /*  u8  bDescriptorSubtype */
++        format_index,               /*  u8  bFormatIndex */
++        bNumFrameDescriptors,       /*  u8  bNumFrameDescriptors */
++        /* guidFormat */
++        'N',  'V',  '1',  '2', 0x00, 0x00, 0x10, 0x00,
++        0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
++        0x10,                       /*  u8  bBitsPerPixel */
++        0x01,                       /*  u8  bDefaultFrameIndex */
++        0x00,                       /*  u8  bAspectRatioX */
++        0x00,                       /*  u8  bAspectRatioY */
++        0x00,                       /*  u8  bmInterlaceFlags */
++        0x00,                       /*  u8  bCopyProtect */
++    };
++
++    uint8_t mjpeg_fmt[] = {
++        11, CS_INTERFACE, VS_FORMAT_MJPEG, format_index,
++        bNumFrameDescriptors, 0, 1, 0, 0, 0, 0,
++    };
++
++    assert(qemu_video_pixfmt_supported(mode->pixelformat));
++    switch(mode->pixelformat) {
++    case QEMU_VIDEO_PIX_FMT_YUYV:
++        format_data = yuyv_fmt;
++        break;
++    case QEMU_VIDEO_PIX_FMT_NV12:
++        format_data = nv12_fmt;
++        break;
++    case QEMU_VIDEO_PIX_FMT_MJPEG:
++        format_data = mjpeg_fmt;
++        break;
++    }
++
++    iface->ndesc++;
++    iface->descs = g_realloc(iface->descs,
++                             iface->ndesc * sizeof(USBDescOther));
++    desc = &iface->descs[iface->ndesc - 1];
++    desc->length = format_data[0];
++    data = g_malloc0(desc->length);
++    memcpy(data, format_data, format_data[0]);
++    desc->data = data;
++    *len += desc->length;
++
++    for (i = 0; i < bNumFrameDescriptors; i++)
++        usb_video_add_vs_frame(iface, &mode->framesizes[i], mode->pixelformat,
++                               i + 1, len);
++}
++
++static void usb_video_add_vs_desc(USBVideoState *s, USBDescIface *iface)
++{
++    int i, len;
++
++    assert(s->video);
++    assert(iface->descs == NULL);
++    assert(iface->ndesc == 0);
++
++    // parse the header descriptors once we know the total size.
++    len = VS_HEADER_LEN + s->video->nmodes - 1;
++    iface->ndesc = 1;
++    iface->descs = g_new0(USBDescOther, iface->ndesc);
++
++    // parse all formats
++    for (i = 0; i < s->video->nmodes; i++) {
++        usb_video_add_vs_format(iface, &s->video->modes[i], i + 1, &len);
++    }
++
++    usb_video_add_vs_header(&iface->descs[0], len, s->video->nmodes);
++}
++
++static void usb_video_add_vc_desc(USBVideoState *s, USBDescIface *iface)
++{
++    uint8_t *bmControls = NULL;
++    uint32_t bitmap = 0;
++
++    for (int i = 0; i < s->video->ncontrols; i++) {
++
++        VideoControl *control;
++        int pu_control;
++        uint8_t size = 0;
++
++        control = &s->video->controls[i];
++        bitmap |= usb_video_pu_control_bits(control->type);
++        pu_control = usb_video_pu_control_type(control->type, &size);
++
++        if (pu_control == PU_CONTROL_UNDEFINED)
++            continue;
++
++        s->pu_attrs[control->type] = (USBVideoControlInfo) {
++
++            .selector = pu_control,
++            .caps     = CONTROL_CAP_GET | CONTROL_CAP_SET | CONTROL_CAP_ASYNCHRONOUS,
++            .size     = size,
++
++            .value[ATTRIBUTE_DEF] = cpu_to_le32(control->def),
++            .value[ATTRIBUTE_MIN] = cpu_to_le32(control->min),
++            .value[ATTRIBUTE_MAX] = cpu_to_le32(control->max),
++            .value[ATTRIBUTE_CUR] = cpu_to_le32(control->def),
++            .value[ATTRIBUTE_RES] = cpu_to_le32(control->step)
++        };
++    }
++
++    for (uint8_t i = 0; i < iface->ndesc; i++) {
++
++        if (iface->descs[i].data[2] == VC_PROCESSING_UNIT) {
++            bmControls = (uint8_t*) &iface->descs[i].data[8];
++        }
++    }
++
++    /*
++     * PU descriptor not found. Should not happen...
++     * */
++    assert(bmControls != NULL);
++
++    bitmap = cpu_to_le32(bitmap);
++
++    *(bmControls + 0) = (bitmap >>  0) & 0xff;
++    *(bmControls + 1) = (bitmap >>  8) & 0xff;
++    *(bmControls + 2) = (bitmap >> 16) & 0xff;
++}
++
++static const USBDescIface *usb_video_desc_iface_new(USBDevice *dev)
++{
++
++    USBVideoState *s = USB_VIDEO(dev);
++    USBDescIface *d = g_new0(USBDescIface, USB_VIDEO_IFACE_COUNT);
++
++    d[VC].bInterfaceNumber   = IF_CONTROL;
++    d[VC].bInterfaceClass    = USB_CLASS_VIDEO;
++    d[VC].bInterfaceSubClass = SC_VIDEOCONTROL;
++    d[VC].bInterfaceProtocol = PC_PROTOCOL_15;
++    d[VC].iInterface         = STR_VIDEO_CONTROL;
++    d[VC].ndesc              = ARRAY_SIZE(vc_iface_descs);
++    d[VC].descs              = (USBDescOther *) &vc_iface_descs;
++    d[VC].bNumEndpoints      = ARRAY_SIZE(vc_iface_eps);
++    d[VC].eps                = (USBDescEndpoint *)vc_iface_eps;
++
++    d[VS0].bInterfaceNumber   = IF_STREAMING;
++    d[VS0].bAlternateSetting  = ALTSET_OFF;
++    d[VS0].bNumEndpoints      = 0;
++    d[VS0].bInterfaceClass    = USB_CLASS_VIDEO;
++    d[VS0].bInterfaceSubClass = SC_VIDEOSTREAMING;
++    d[VS0].bInterfaceProtocol = PC_PROTOCOL_15;
++    d[VS0].iInterface         = STR_VIDEO_STREAMING;
++
++    d[VS1].bInterfaceNumber   = IF_STREAMING;
++    d[VS1].bAlternateSetting  = ALTSET_STREAMING;
++    d[VS1].bNumEndpoints      = 0;
++    d[VS1].bInterfaceClass    = USB_CLASS_VIDEO;
++    d[VS1].bInterfaceSubClass = SC_VIDEOSTREAMING;
++    d[VS1].bInterfaceProtocol = PC_PROTOCOL_15;
++    d[VS1].iInterface         = STR_VIDEO_STREAMING_ALTERNATE1;
++    d[VS1].bNumEndpoints      = ARRAY_SIZE(vs_iface_eps);
++    d[VS1].eps                = (USBDescEndpoint *)vs_iface_eps;
++
++    usb_video_add_vs_desc(s, &d[VS0]);
++    usb_video_add_vc_desc(s, &d[VC]);
++
++    return d;
++}
++
++static const USBDescDevice *usb_video_desc_device_new(USBDevice *dev,
++                                                      const uint16_t bcdUSB,
++                                                      const uint8_t bMaxPacketSize0)
++{
++    USBDescDevice *d = g_new0(USBDescDevice, 1);
++    USBDescConfig *c = g_new0(USBDescConfig, 1);
++
++    d->bcdUSB              = bcdUSB;
++    d->bDeviceClass        = USB_CLASS_MISCELLANEOUS;
++    d->bDeviceSubClass     = 2;
++    d->bDeviceProtocol     = 1;
++    d->bMaxPacketSize0     = bMaxPacketSize0;
++    d->bNumConfigurations  = 1;
++
++    d->confs = c;
++    c->bNumInterfaces      = 2;
++    c->bConfigurationValue = 1;
++    c->iConfiguration      = STR_CONFIG;
++    c->bmAttributes        = USB_CFG_ATT_ONE | USB_CFG_ATT_SELFPOWER;
++    c->bMaxPower           = 0x32;
++    c->nif_groups          = ARRAY_SIZE(desc_if_groups);
++    c->if_groups           = desc_if_groups;
++    c->nif                 = USB_VIDEO_IFACE_COUNT;
++    c->ifs                 = usb_video_desc_iface_new(dev);
++
++    return d;
++}
++
++static void usb_video_desc_new(USBDevice *dev)
++{
++    USBDesc *d;
++
++    d = g_new0(USBDesc, 1);
++    d->id.idVendor      = USBVIDEO_VENDOR_NUM;
++    d->id.idProduct     = USBVIDEO_PRODUCT_NUM;
++    d->id.bcdDevice     = 0;
++    d->id.iManufacturer = STR_MANUFACTURER;
++    d->id.iProduct      = STR_PRODUCT;
++    d->id.iSerialNumber = STR_SERIALNUMBER;
++    d->str              = usb_video_stringtable;
++    d->full             = usb_video_desc_device_new(dev, 0x0100, 8);
++    d->high             = usb_video_desc_device_new(dev, 0x0200, 64);
++
++    dev->usb_desc = d;
++}
++
++static void usb_video_desc_free(USBDevice *dev)
++{
++    const USBDesc *d = dev->usb_desc;
++    g_free((void *)d->full->confs->ifs);
++    g_free((void *)d->full->confs);
++    g_free((void *)d->high->confs->ifs);
++    g_free((void *)d->high->confs);
++    g_free((void *)d->super->confs);
++    g_free((void *)d->full);
++    g_free((void *)d->high);
++    g_free((void *)d->super);
++
++    dev->usb_desc = NULL;
++}
++
++static void usb_video_handle_data_control_in(USBDevice *dev, USBPacket *p)
++{
++    USBVideoState *s = USB_VIDEO(dev);
++    USBBus *bus = usb_bus_from_device(dev);
++    USBVideoControlStats *usb_status = NULL;
++    QEMUIOVector *iov = p->combined ? &p->combined->iov : &p->iov;
++    size_t len = 0;
++
++    if (QTAILQ_EMPTY(&s->control_status)) {
++
++        p->status = USB_RET_NAK;
++        goto out;
++    }
++
++    usb_status = QTAILQ_FIRST(&s->control_status);
++    QTAILQ_REMOVE(&s->control_status, usb_status, list);
++
++    len = MIN(5 + usb_status->size, iov->size);
++    usb_packet_copy(p, &usb_status->status, len);
++
++    p->status = USB_RET_SUCCESS;
++
++out:
++    trace_usb_video_handle_data_control_in(bus->busnr, dev->addr, len);
++}
++
++static void usb_video_handle_data_streaming_in(USBDevice *dev, USBPacket *p)
++{
++    USBVideoState *s = USB_VIDEO(dev);
++    USBBus *bus = usb_bus_from_device(dev);
++    QEMUIOVector *iov = p->combined ? &p->combined->iov : &p->iov;
++    size_t payload_length, packet_with_header_length;
++    VideoFrameChunk frame_chunk;
++    Error *err = NULL;
++    int rc;
++
++    VideoImagePayloadHeader header = {
++
++        .bmHeaderInfo  = PAYLOAD_HEADER_EOH | (s->fid ? PAYLOAD_HEADER_FID : 0),
++        .bHeaderLength = 2
++    };
++
++    packet_with_header_length = p->actual_length + header.bHeaderLength;
++    payload_length            = iov->size - packet_with_header_length;
++
++    if (s->altset != ALTSET_STREAMING) {
++
++        p->status = USB_RET_NAK;
++        return;
++    }
++
++    if (packet_with_header_length >= iov->size) {
++
++        p->status = USB_RET_STALL;
++        return;
++    }
++
++
++    rc = qemu_videodev_read_frame(s->video, payload_length, &frame_chunk, &err);
++
++    if (rc == VIDEODEV_RC_UNDERRUN) {
++
++        error_free(err);
++        /* No frame ready between frames: an empty isochronous slot is normal. */
++        p->status = USB_RET_SUCCESS;
++        return;
++    }
++
++    if (rc != VIDEODEV_RC_OK) {
++
++        error_reportf_err(err, "%s: ", TYPE_USB_VIDEO);
++        p->status = USB_RET_STALL;
++        return;
++    }
++
++    if (qemu_videodev_current_frame_length(s->video) == 0) {
++
++        trace_usb_video_uvc_frame(dev->addr);
++        header.bmHeaderInfo |= PAYLOAD_HEADER_EOF;
++        s->fid = !s->fid;
++    }
++
++    usb_packet_copy(p, &header, header.bHeaderLength);
++    usb_packet_copy(p, frame_chunk.data, frame_chunk.size);
++    qemu_videodev_read_frame_done(s->video, NULL);
++
++    p->status = USB_RET_SUCCESS;
++
++    trace_usb_video_handle_data_streaming_in(bus->busnr, dev->addr, payload_length);
++}
++
++static uint32_t usb_video_get_max_framesize(Videodev *video)
++{
++    uint32_t max_framesize = 0;
++
++    for (int i = 0; i < video->nmodes; i++) {
++
++        VideoMode *mode = &video->modes[i];
++
++        for (int j = 0; j < mode->nframesize; j++) {
++
++            const uint32_t height = mode->framesizes[j].height;
++            const uint32_t width  = mode->framesizes[j].width;
++
++            if (height * width * 2 > max_framesize)
++                max_framesize = height * width * 2;
++        }
++    }
++
++    return max_framesize;
++}
++
++static int usb_video_initialize(USBDevice *dev)
++{
++    USBVideoState *s = USB_VIDEO(dev);
++    VideoStreamingControl *vsc;
++
++    /*
++     * build USB descriptors
++     * */
++
++    usb_video_desc_new(dev);
++    usb_desc_create_serial(dev);
++    usb_desc_init(dev);
++
++    /*
++     * initialize video streaming control attributes
++     * */
++
++    s->vsc_info = 0;
++    s->vsc_len  = sizeof(VideoStreamingControl);
++
++    vsc = &s->vsc_attrs[ATTRIBUTE_DEF];
++
++    vsc->bFormatIndex             = 1;
++    vsc->bFrameIndex              = 1;
++    const VideoFramesize *first = &s->video->modes[0].framesizes[0];
++    const VideoFramerate *rate = &first->framerates[0];
++    vsc->dwFrameInterval          = cpu_to_le32(10000000ULL * rate->numerator /
++                                               rate->denominator);
++    vsc->wDelay                   = cpu_to_le16(32);
++    vsc->dwMaxVideoFrameSize      = cpu_to_le32(usb_video_get_max_framesize(s->video));
++    vsc->dwMaxPayloadTransferSize = cpu_to_le32(1024);
++    vsc->dwClockFrequency         = cpu_to_le32(15000000);
++
++    memcpy(&s->vsc_attrs[ATTRIBUTE_CUR], vsc, sizeof(VideoStreamingControl));
++    memcpy(&s->vsc_attrs[ATTRIBUTE_MIN], vsc, sizeof(VideoStreamingControl));
++    memcpy(&s->vsc_attrs[ATTRIBUTE_MAX], vsc, sizeof(VideoStreamingControl));
++
++    return 0;
++}
++
++static void usb_video_realize(USBDevice *dev, Error **errp)
++{
++    USBBus *bus = usb_bus_from_device(dev);
++    USBVideoState *s = USB_VIDEO(dev);
++
++    trace_usb_video_realize(bus->busnr, dev->addr);
++
++    if (!s->video) {
++        error_setg(errp, QERR_MISSING_PARAMETER, "videodev");
++        return;
++    }
++
++    if (usb_video_initialize(dev) < 0) {
++        error_setg(errp, "%s: Could not initialize USB video", TYPE_USB_VIDEO);
++        return;
++    }
++
++    QTAILQ_INIT(&s->control_status);
++
++    s->dev.opaque      = s;
++    s->altset          = ALTSET_OFF;
++    s->fid             = false;
++    s->error           = 0;
++    s->streaming_error = 0;
++}
++
++static void usb_video_handle_reset(USBDevice *dev)
++{
++    USBBus *bus = usb_bus_from_device(dev);
++
++    trace_usb_video_handle_reset(bus->busnr, dev->addr);
++}
++
++static void usb_video_queue_control_status(USBDevice *dev, uint8_t bOriginator,
++                                           uint8_t bSelector, uint32_t *value, uint8_t size)
++{
++    USBVideoState *s = USB_VIDEO(dev);
++    // USBBus *bus = usb_bus_from_device(dev);
++    USBVideoControlStats *usb_status;
++    VideoControlStatus *status;
++
++    usb_status = g_malloc0(sizeof(USBVideoControlStats));
++    usb_status->size = size;
++    status = &usb_status->status;
++    status->bStatusType = STATUS_INTERRUPT_CONTROL;
++    status->bOriginator = bOriginator;
++    status->bEvent = 0;
++    status->bSelector = bSelector;
++    status->bAttribute = STATUS_CONTROL_VALUE_CHANGE;
++    memcpy(status->bValue, value, size);
++
++    QTAILQ_INSERT_TAIL(&s->control_status, usb_status, list);
++    // trace_usb_video_queue_control_status(bus->busnr, dev->addr, bOriginator,
++    //                                      bSelector, *value, size);
++}
++
++
++static int usb_video_set_vs_control(USBDevice *dev, uint8_t req, int length, uint8_t *data)
++{
++    USBVideoState *s = USB_VIDEO(dev);
++    int idx = -1;
++    int ret = USB_RET_STALL;
++
++    REQ_TO_ATTR(req, idx);
++    if ((idx >= 0) && (length <= sizeof(s->vsc_attrs[0]))) {
++        VideoStreamingControl *dst = s->vsc_attrs + idx;
++        VideoStreamingControl *src = (VideoStreamingControl *)data;
++
++        dst->bFormatIndex = src->bFormatIndex;
++        dst->bFrameIndex = src->bFrameIndex;
++        VIDEO_CONTROL_TEST_AND_SET(src->bmHint, dwFrameInterval, src, dst);
++        VIDEO_CONTROL_TEST_AND_SET(src->bmHint, wKeyFrameRate, src, dst);
++        VIDEO_CONTROL_TEST_AND_SET(src->bmHint, wPFrameRate, src, dst);
++        VIDEO_CONTROL_TEST_AND_SET(src->bmHint, wCompQuality, src, dst);
++        VIDEO_CONTROL_TEST_AND_SET(src->bmHint, wCompWindowSize, src, dst);
++        ret = length;
++    }
++
++    return ret;
++}
++
++static int usb_video_get_control(USBDevice *dev, int request, int value,
++                                 int index, int length, uint8_t *data)
++{
++    USBVideoState *s = USB_VIDEO(dev);
++    uint8_t req = request & 0xff;
++    uint8_t cs = value >> 8;
++    uint8_t intfnum = index & 0xff;
++    uint8_t unit = index >> 8;
++    int ret = USB_RET_STALL;
++
++    switch (intfnum) {
++    case IF_CONTROL:
++        switch (unit) {
++        case 0:
++            if (length != 1) {
++                break;
++            }
++
++            if (cs == VC_VIDEO_POWER_MODE_CONTROL) {
++                data[0] = 127; /* 4.2.1.1 Power Mode Control */
++                ret = 1;
++            } else if (cs == VC_REQUEST_ERROR_CODE_CONTROL) {
++                data[0] = s->error; /* 4.2.1.2 Request Error Code Control */
++                s->error = 0;
++                ret = 1;
++            }
++            break;
++
++        case PROCESSING_UNIT:
++            {
++                VideoControlType t = usb_video_pu_control_type_to_qemu(cs);
++                handle_get_control(s->pu_attrs, req, t, length, data, ret);
++            }
++            break;
++
++        case SELECTOR_UNIT:
++        case ENCODING_UNIT:
++        default:
++            /* TODO XU control support */
++            break;
++        }
++        break;
++
++    case IF_STREAMING:
++        switch (cs) {
++        case VS_PROBE_CONTROL:
++            if (req == GET_CUR) {
++                ret = MIN(length, (int)sizeof(s->vsc_attrs[ATTRIBUTE_CUR]));
++                memcpy(data, &s->vsc_attrs[ATTRIBUTE_CUR], ret);
++            } else {
++                handle_get_streaming(s, req, vsc, length, data, ret);
++            }
++            break;
++
++        case VS_STREAM_ERROR_CODE_CONTROL:
++            if (length != 1)
++                break;
++
++            data[0] = s->streaming_error;
++            ret     = 1;
++            break;
++
++        default:
++            qemu_log_mask(LOG_UNIMP, "%s: get streamimg %d not implemented\n",
++                          TYPE_USB_VIDEO, cs);
++        }
++
++        break;
++    }
++
++
++    return ret;
++}
++
++static int usb_video_set_control(USBDevice *dev, int request, int value,
++                                 int index, int length, uint8_t *data)
++{
++    USBVideoState *s = USB_VIDEO(dev);
++    // USBBus *bus = usb_bus_from_device(dev);
++    uint8_t req = request & 0xff;
++    uint8_t cs = value >> 8;
++    uint8_t intfnum = index & 0xff;
++    uint8_t unit = index >> 8;
++    int ret = USB_RET_STALL;
++
++    switch (intfnum) {
++    case IF_CONTROL:
++        switch (unit) {
++        case PROCESSING_UNIT:
++            {
++                uint32_t val = 0;
++                VideoControl ctrl;
++                VideoControlType type;
++                Error *local_err = NULL;
++
++                type = usb_video_pu_control_type_to_qemu(cs);
++                if (type == VideoControlTypeMax) {
++                    break;
++                }
++
++                if (length > 4) {
++                    break;
++                }
++
++                memcpy(&val, data, length);
++                val = le32_to_cpu(val);
++                ctrl.type = type;
++                ctrl.cur = val;
++                if (qemu_videodev_set_control(s->video, &ctrl, &local_err) != VIDEODEV_RC_OK) {
++                    error_reportf_err(local_err, "%s: ", TYPE_USB_VIDEO);
++                    break;
++                }
++
++                memcpy(&s->pu_attrs[type].value[ATTRIBUTE_CUR], data, length);
++                ret = length;
++                usb_video_queue_control_status(dev, PROCESSING_UNIT, cs,
++                                               &val, length);
++            }
++            break;
++
++        /* TODO XU control support */
++        }
++
++        break;
++
++    case IF_STREAMING:
++        switch (cs) {
++        case VS_PROBE_CONTROL:
++        case VS_COMMIT_CONTROL:
++            {
++                VideoStreamingControl *vsc = (VideoStreamingControl*) data;
++
++                VideoStreamOptions opts = {
++                    .format_index   = vsc->bFormatIndex - 1,
++                    .frame_index    = vsc->bFrameIndex - 1,
++                    .frame_interval = le32_to_cpu(vsc->dwFrameInterval)
++                };
++
++                if (qemu_videodev_check_options(s->video, &opts) == false) {
++                    s->error = VC_ERROR_OUT_OF_RANGE;
++                    break;
++                }
++
++                ret = usb_video_set_vs_control(dev, req, length, data);
++            }
++            break;
++
++        default:
++            qemu_log_mask(LOG_UNIMP, "%s: set streamimg %d not implemented\n",
++                          TYPE_USB_VIDEO, cs);
++        }
++
++        break;
++    }
++
++    // trace_usb_video_set_control(bus->busnr, dev->addr, intfnum, cs, ret);
++    return ret;
++}
++
++static void usb_video_handle_control(USBDevice *dev, USBPacket *p,
++                                    int request, int value, int index,
++                                    int length, uint8_t *data)
++{
++    int ret;
++    USBBus *bus = usb_bus_from_device(dev);
++
++    trace_usb_video_handle_control(bus->busnr, dev->addr, request, value);
++
++    ret = usb_desc_handle_control(dev, p, request, value, index, length, data);
++    if (ret >= 0) {
++        return;
++    }
++
++    switch (request) {
++    case ClassInterfaceRequest | GET_CUR:
++    case ClassInterfaceRequest | GET_MIN:
++    case ClassInterfaceRequest | GET_MAX:
++    case ClassInterfaceRequest | GET_RES:
++    case ClassInterfaceRequest | GET_LEN:
++    case ClassInterfaceRequest | GET_INFO:
++    case ClassInterfaceRequest | GET_DEF:
++        ret = usb_video_get_control(dev, request, value, index, length, data);
++        if (ret < 0) {
++            goto error;
++        }
++        break;
++    case ClassInterfaceOutRequest | SET_CUR:
++        ret = usb_video_set_control(dev, request, value, index, length, data);
++        if (ret < 0) {
++            goto error;
++        }
++        break;
++    case ClassInterfaceRequest | GET_CUR_ALL:
++    case ClassInterfaceRequest | GET_MIN_ALL:
++    case ClassInterfaceRequest | GET_MAX_ALL:
++    case ClassInterfaceRequest | GET_RES_ALL:
++    case ClassInterfaceRequest | GET_DEF_ALL:
++    case ClassInterfaceOutRequest | SET_CUR_ALL:
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: request %d not implemented\n",
++                      TYPE_USB_VIDEO, request);
++        goto error;
++    }
++
++    p->actual_length = ret;
++    p->status = USB_RET_SUCCESS;
++
++    return;
++
++error:
++    trace_usb_video_handle_control_error(bus->busnr, dev->addr, request,
++        value, index, length);
++    p->status = USB_RET_STALL;
++}
++
++static void usb_video_handle_data(USBDevice *dev, USBPacket *p)
++{
++    if ((p->pid == USB_TOKEN_IN) && (p->ep->nr == EP_STREAMING)) {
++        usb_video_handle_data_streaming_in(dev, p);
++        return;
++    } else if ((p->pid == USB_TOKEN_IN) && (p->ep->nr == EP_CONTROL)) {
++        usb_video_handle_data_control_in(dev, p);
++        return;
++    }
++
++    p->status = USB_RET_STALL;
++}
++
++static void usb_video_set_streaming_altset(USBDevice *dev, int altset)
++{
++    USBVideoState *s = USB_VIDEO(dev);
++    Error *local_err = NULL;
++
++    if (s->altset == altset)
++        return;
++
++    switch (altset) {
++    case ALTSET_OFF:
++        {
++            if (qemu_videodev_stream_off(s->video, &local_err) != VIDEODEV_RC_OK) {
++
++                s->error = VC_ERROR_INVALID_REQUEST;
++                error_reportf_err(local_err, "%s: ", TYPE_USB_VIDEO);
++                return;
++            }
++        }
++        break;
++
++    case ALTSET_STREAMING:
++        {
++            VideoStreamingControl *vsc = &s->vsc_attrs[ATTRIBUTE_CUR];
++
++            VideoStreamOptions opts = {
++                .format_index   = vsc->bFormatIndex - 1,
++                .frame_index    = vsc->bFrameIndex - 1,
++                .frame_interval = le32_to_cpu(vsc->dwFrameInterval)
++            };
++
++            if (qemu_videodev_stream_on(s->video, &opts, &local_err) != VIDEODEV_RC_OK) {
++
++                s->error = VC_ERROR_INVALID_REQUEST;
++                error_reportf_err(local_err, "%s: ", TYPE_USB_VIDEO);
++                return;
++            }
++        }
++        break;
++    }
++
++    s->altset = altset;
++}
++
++static void usb_video_set_interface(USBDevice *dev, int iface,
++                                    int old, int value)
++{
++    USBBus *bus = usb_bus_from_device(dev);
++    trace_usb_video_set_interface(bus->busnr, dev->addr, iface, value);
++
++    if (iface == IF_STREAMING) {
++        usb_video_set_streaming_altset(dev, value);
++    }
++}
++
++static void usb_video_unrealize(USBDevice *dev)
++{
++    USBBus *bus = usb_bus_from_device(dev);
++    trace_usb_video_unrealize(bus->busnr, dev->addr);
++    //USBVideoState *s = USB_VIDEO(dev);
++
++    usb_video_desc_free(dev);
++}
++
++static const Property usb_video_properties[] = {
++    DEFINE_VIDEO_PROPERTIES(USBVideoState, video),
++};
++
++static void usb_video_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    USBDeviceClass *k = USB_DEVICE_CLASS(klass);
++
++    device_class_set_props(dc, usb_video_properties);
++    set_bit(DEVICE_CATEGORY_USB, dc->categories);
++    k->product_desc   = "QEMU USB Video Interface";
++    k->realize        = usb_video_realize;
++    k->handle_control = usb_video_handle_control;
++    k->handle_reset   = usb_video_handle_reset;
++    k->handle_data    = usb_video_handle_data;
++    k->unrealize      = usb_video_unrealize;
++    k->set_interface  = usb_video_set_interface;
++}
++
++static const TypeInfo usb_video_info = {
++    .name          = TYPE_USB_VIDEO,
++    .parent        = TYPE_USB_DEVICE,
++    .instance_size = sizeof(USBVideoState),
++    .class_init    = usb_video_class_init,
++};
++
++static void usb_video_register_types(void)
++{
++    type_register_static(&usb_video_info);
++}
++
++type_init(usb_video_register_types)
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index 35c38370f4..57417b6cce 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -94,3 +94,5 @@ endif
+ system_ss.add(when: ['CONFIG_USB', 'CONFIG_XEN_BUS', libusb], if_true: files('xen-usb.c'))
+ 
+ modules += { 'hw-usb': hw_usb_modules }
++
++system_ss.add(when: 'CONFIG_USB_VIDEO', if_true: files('dev-video.c'))
+diff --git a/hw/usb/trace-events b/hw/usb/trace-events
+index abb4ca4725..53f2881dac 100644
+--- a/hw/usb/trace-events
++++ b/hw/usb/trace-events
+@@ -399,3 +399,16 @@ usb_vmapple_tablet_report(uint8_t buttons, uint16_t x, uint16_t y, int16_t wheel
+ usb_vmapple_tablet_queue_full(void) "queue full"
+ usb_vmapple_tablet_get_report(uint8_t type, uint8_t id) "type %u id %u"
+ usb_vmapple_tablet_set_report(uint8_t id, uint8_t value) "feature %u value %u"
++
++
++# dev-video.c
++usb_video_handle_control(int bus, int addr, int request, int value) "dev %d:%u got control 0x%x, value 0x%x"
++usb_video_handle_control_error(int bus, int addr, int request, int value, int index, int length) "dev %d:%u got unsupported/bogus control request 0x%x, value 0x%x, index 0x%x, length 0x%x"
++usb_video_handle_data_control_in(int bus, int addr, int len) "dev %d:%u streaming in %d"
++usb_video_handle_data_streaming_in(int bus, int addr, int len) "dev %d:%u streaming in %d"
++usb_video_handle_reset(int bus, int addr) "dev %d:%u reset"
++usb_video_set_interface(int bus, int addr, int iface, int value) "dev %d:%u set iface %d with value %d"
++usb_video_realize(int bus, int addr) "dev %d:%u"
++usb_video_unrealize(int bus, int addr) "dev %d:%u"
++usb_video_v4l2_frame(uint32_t sequence, uint32_t bytesused, uint64_t timestamp_us) "seq %u bytes %u capture-us %" PRIu64
++usb_video_uvc_frame(int addr) "dev %d frame finished"
+diff --git a/hw/usb/video.h b/hw/usb/video.h
+new file mode 100644
+index 0000000000..5d8f0905e3
+--- /dev/null
++++ b/hw/usb/video.h
+@@ -0,0 +1,312 @@
++#ifndef HW_USB_VIDEO_H
++#define HW_USB_VIDEO_H
++
++/* Base on UVC specification 1.5 */
++
++/* A.2. Video Interface Subclass Codes */
++#define SC_UNDEFINED                  0x00
++#define SC_VIDEOCONTROL               0x01
++#define SC_VIDEOSTREAMING             0x02
++#define SC_VIDEO_INTERFACE_COLLECTION 0x03
++
++/* A.3. Video Interface Protocol Codes */
++#define PC_PROTOCOL_UNDEFINED 0x00
++#define PC_PROTOCOL_15        0x01
++
++/* A.4. Video Class-Specific Descriptor Types */
++#define CS_UNDEFINED     0x20
++#define CS_DEVICE        0x21
++#define CS_CONFIGURATION 0x22
++#define CS_STRING        0x23
++#define CS_INTERFACE     0x24
++#define CS_ENDPOINT      0x25
++
++/* A.5. Video Class-Specific VC Interface Descriptor Subtypes */
++#define VC_DESCRIPTOR_UNDEFINED 0x00
++#define VC_HEADER               0x01
++#define VC_INPUT_TERMINAL       0x02
++#define VC_OUTPUT_TERMINAL      0x03
++#define VC_SELECTOR_UNIT        0x04
++#define VC_PROCESSING_UNIT      0x05
++#define VC_EXTENSION_UNIT       0x06
++#define VC_ENCODING_UNIT        0x07
++
++/* A.6. Video Class-Specific VS Interface Descriptor Subtypes */
++#define VS_UNDEFINED             0x00
++#define VS_INPUT_HEADER          0x01
++#define VS_OUTPUT_HEADER         0x02
++#define VS_STILL_IMAGE_FRAME     0x03
++#define VS_FORMAT_UNCOMPRESSED   0x04
++#define VS_FRAME_UNCOMPRESSED    0x05
++#define VS_FORMAT_MJPEG          0x06
++#define VS_FRAME_MJPEG           0x07
++#define VS_FORMAT_MPEG2TS        0x0A
++#define VS_FORMAT_DV             0x0C
++#define VS_COLORFORMAT           0x0D
++#define VS_FORMAT_FRAME_BASED    0x10
++#define VS_FRAME_FRAME_BASED     0x11
++#define VS_FORMAT_STREAM_BASED   0x12
++#define VS_FORMAT_H264           0x13
++#define VS_FRAME_H264            0x14
++#define VS_FORMAT_H264_SIMULCAST 0x15
++#define VS_FORMAT_VP8            0x16
++#define VS_FRAME_VP8             0x17
++#define VS_FORMAT_VP8_SIMULCAST  0x18
++
++/* A.7. Video Class-Specific Endpoint Descriptor Subtypes */
++#define EP_UNDEFINED 0x00
++#define EP_GENERAL   0x01
++#define EP_ENDPOINT  0x02
++#define EP_INTERRUPT 0x03
++
++/* A.8. Video Class-Specific Request Codes */
++#define RC_UNDEFINED 0x00
++#define SET_CUR      0x01
++#define SET_CUR_ALL  0x11
++#define GET_CUR      0x81
++#define GET_MIN      0x82
++#define GET_MAX      0x83
++#define GET_RES      0x84
++#define GET_LEN      0x85
++#define GET_INFO     0x86
++#define GET_DEF      0x87
++#define GET_CUR_ALL  0x91
++#define GET_MIN_ALL  0x92
++#define GET_MAX_ALL  0x93
++#define GET_RES_ALL  0x94
++#define GET_DEF_ALL  0x97
++
++/* 4.1.2 Get Request: Defined Bits Containing Capabilities of the Control */
++#define CONTROL_CAP_GET          (1 << 0)
++#define CONTROL_CAP_SET          (1 << 1)
++#define CONTROL_CAP_DISABLED     (1 << 2)
++#define CONTROL_CAP_AUTOUPDATE   (1 << 3)
++#define CONTROL_CAP_ASYNCHRONOUS (1 << 4)
++
++/* 4.2.1.2 Request Error Code Control */
++#define VC_ERROR_NOT_READY                  0x01
++#define VC_ERROR_WRONG_STATE                0x02
++#define VC_ERROR_POWER                      0x03
++#define VC_ERROR_OUT_OF_RANGE               0x04
++#define VC_ERROR_INVALID_UNIT               0x05
++#define VC_ERROR_INVALID_CONTROL            0x06
++#define VC_ERROR_INVALID_REQUEST            0x07
++#define VC_ERROR_INVALID_VALUE_WITHIN_RANGE 0x08
++
++/* 4.3.1.7 Stream Error Code Control */
++#define VS_ERROR_PROTECTED_CONTENT      0x1
++#define VS_ERROR_INPUT_BUFFER_UNDERRUN  0x2
++#define VS_ERROR_DATA_DISCONTINUITY     0x3
++#define VS_ERROR_OUTPUT_BUFFER_UNDERRUN 0x4
++#define VS_ERROR_OUTPUT_BUFFER_OVERRUN  0x5
++#define VS_ERROR_FORMAT_CHANGE          0x6
++#define VS_ERROR_STILL_IMAGE_CAPTURE    0x7
++
++/* A.9.1. VideoControl Interface Control Selectors */
++#define VC_CONTROL_UNDEFINED          0x00
++#define VC_VIDEO_POWER_MODE_CONTROL   0x01
++#define VC_REQUEST_ERROR_CODE_CONTROL 0x02
++
++/* A.9.2. Terminal Control Selectors */
++#define TE_CONTROL_UNDEFINED 0x00
++
++/* A.9.3. Selector Unit Control Selectors */
++#define SU_CONTROL_UNDEFINED    0x00
++#define SU_INPUT_SELECT_CONTROL 0x01
++
++/* A.9.4. Camera Terminal Control Selectors */
++#define CT_CONTROL_UNDEFINED              0x00
++#define CT_SCANNING_MODE_CONTROL          0x01
++#define CT_AE_MODE_CONTROL                0x02
++#define CT_AE_PRIORITY_CONTROL            0x03
++#define CT_EXPOSURE_TIME_ABSOLUTE_CONTROL 0x04
++#define CT_EXPOSURE_TIME_RELATIVE_CONTROL 0x05
++#define CT_FOCUS_ABSOLUTE_CONTROL         0x06
++#define CT_FOCUS_RELATIVE_CONTROL         0x07
++#define CT_FOCUS_AUTO_CONTROL             0x08
++#define CT_IRIS_ABSOLUTE_CONTROL          0x09
++#define CT_IRIS_RELATIVE_CONTROL          0x0A
++#define CT_ZOOM_ABSOLUTE_CONTROL          0x0B
++#define CT_ZOOM_RELATIVE_CONTROL          0x0C
++#define CT_PANTILT_ABSOLUTE_CONTROL       0x0D
++#define CT_PANTILT_RELATIVE_CONTROL       0x0E
++#define CT_ROLL_ABSOLUTE_CONTROL          0x0F
++#define CT_ROLL_RELATIVE_CONTROL          0x10
++#define CT_PRIVACY_CONTROL                0x11
++#define CT_FOCUS_SIMPLE_CONTROL           0x12
++#define CT_WINDOW_CONTROL                 0x13
++#define CT_REGION_OF_INTEREST_CONTROL     0x14
++
++/* A.9.5. Processing Unit Control Selectors */
++#define PU_CONTROL_UNDEFINED                      0x00
++#define PU_BACKLIGHT_COMPENSATION_CONTROL         0x01
++#define PU_BRIGHTNESS_CONTROL                     0x02
++#define PU_CONTRAST_CONTROL                       0x03
++#define PU_GAIN_CONTROL                           0x04
++#define PU_POWER_LINE_FREQUENCY_CONTROL           0x05
++#define PU_HUE_CONTROL                            0x06
++#define PU_SATURATION_CONTROL                     0x07
++#define PU_SHARPNESS_CONTROL                      0x08
++#define PU_GAMMA_CONTROL                          0x09
++#define PU_WHITE_BALANCE_TEMPERATURE_CONTROL      0x0A
++#define PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL 0x0B
++#define PU_WHITE_BALANCE_COMPONENT_CONTROL        0x0C
++#define PU_WHITE_BALANCE_COMPONENT_AUTO_CONTROL   0x0D
++#define PU_DIGITAL_MULTIPLIER_CONTROL             0x0E
++#define PU_DIGITAL_MULTIPLIER_LIMIT_CONTROL       0x0F
++#define PU_HUE_AUTO_CONTROL                       0x10
++#define PU_ANALOG_VIDEO_STANDARD_CONTROL          0x11
++#define PU_ANALOG_LOCK_STATUS_CONTROL             0x12
++#define PU_CONTRAST_AUTO_CONTROL                  0x13
++#define PU_MAX                                    0x14 /* self defined */
++
++/* 3.7.2.5 Processing Unit Descriptor bmControl bits */
++#define PU_CONTRL_BRIGHTNESS                     (1 << 0)
++#define PU_CONTRL_CONTRAST                       (1 << 1)
++#define PU_CONTRL_HUE                            (1 << 2)
++#define PU_CONTRL_SATURATION                     (1 << 3)
++#define PU_CONTRL_SHARPNESS                      (1 << 4)
++#define PU_CONTRL_GAMMA                          (1 << 5)
++#define PU_CONTRL_WHITE_BALANCE_TEMPERATURE      (1 << 6)
++#define PU_CONTRL_WHITE_BALANCE_COMPONENT        (1 << 7)
++#define PU_CONTRL_BACKLIGHT_COMPENSATION         (1 << 8)
++#define PU_CONTRL_GAIN                           (1 << 9)
++#define PU_CONTRL_POWER_LINE_FREQUENCY           (1 << 10)
++#define PU_CONTRL_HUE_AUTO                       (1 << 11)
++#define PU_CONTRL_WHITE_BALANCE_TEMPERATURE_AUTO (1 << 12)
++#define PU_CONTRL_WHITE_BALANCE_COMPONENT_AUTO   (1 << 13)
++#define PU_CONTRL_DIGITAL_MULTIPLIER             (1 << 14)
++#define PU_CONTRL_DIGITAL_MULTIPLIER_LIMIT       (1 << 15)
++#define PU_CONTRL_ANALOG_VIDEO_STANDARD          (1 << 16)
++#define PU_CONTRL_ANALOG_VIDEO_LOCK_STATUS       (1 << 17)
++#define PU_CONTRL_CONTRAST_AUTO                  (1 << 18)
++
++/* A.9.6. Encoding Unit Control Selectors */
++#define EU_CONTROL_UNDEFINED           0x00
++#define EU_SELECT_LAYER_CONTROL        0x01
++#define EU_PROFILE_TOOLSET_CONTROL     0x02
++#define EU_VIDEO_RESOLUTION_CONTROL    0x03
++#define EU_MIN_FRAME_INTERVAL_CONTROL  0x04
++#define EU_SLICE_MODE_CONTROL          0x05
++#define EU_RATE_CONTROL_MODE_CONTROL   0x06
++#define EU_AVERAGE_BITRATE_CONTROL     0x07
++#define EU_CPB_SIZE_CONTROL            0x08
++#define EU_PEAK_BIT_RATE_CONTROL       0x09
++#define EU_QUANTIZATION_PARAMS_CONTROL 0x0A
++#define EU_SYNC_REF_FRAME_CONTROL      0x0B
++#define EU_LTR_BUFFER_ CONTROL         0x0C
++#define EU_LTR_PICTURE_CONTROL         0x0D
++#define EU_LTR_VALIDATION_CONTROL      0x0E
++#define EU_LEVEL_IDC_LIMIT_CONTROL     0x0F
++#define EU_SEI_PAYLOADTYPE_CONTROL     0x10
++#define EU_QP_RANGE_CONTROL            0x11
++#define EU_PRIORITY_CONTROL            0x12
++#define EU_START_OR_STOP_LAYER_CONTROL 0x13
++#define EU_ERROR_RESILIENCY_CONTROL    0x14
++
++/* A.9.8. VideoStreaming Interface Control Selectors */
++#define VS_CONTROL_UNDEFINED            0x00
++#define VS_PROBE_CONTROL                0x01
++#define VS_COMMIT_CONTROL               0x02
++#define VS_STILL_PROBE_CONTROL          0x03
++#define VS_STILL_COMMIT_CONTROL         0x04
++#define VS_STILL_IMAGE_TRIGGER_CONTROL  0x05
++#define VS_STREAM_ERROR_CODE_CONTROL    0x06
++#define VS_GENERATE_KEY_FRAME_CONTROL   0x07
++#define VS_UPDATE_FRAME_SEGMENT_CONTROL 0x08
++#define VS_SYNCH_DELAY_CONTROL          0x09
++
++/* B.1. USB Terminal Types */
++#define TT_VENDOR_SPECIFIC 0x0100
++#define TT_STREAMING       0x0101
++
++/* B.2. Input Terminal Types */
++#define ITT_VENDOR_SPECIFIC       0x0200
++#define ITT_CAMERA                0x0201
++#define ITT_MEDIA_TRANSPORT_INPUT 0x0202
++
++/* B.3. Output Terminal Types */
++#define OTT_VENDOR_SPECIFIC        0x0300
++#define OTT_DISPLAY                0x0301
++#define OTT_MEDIA_TRANSPORT_OUTPUT 0x0302
++
++/* B.4. External Terminal Types */
++#define EXTERNAL_VENDOR_SPECIFIC 0x0400
++#define COMPOSITE_CONNECTOR      0x0401
++#define SVIDEO_CONNECTOR         0x0402
++#define COMPONENT_CONNECTOR      0x0403
++
++/* 4.3.1.1. Video Probe and Commit Controls */
++#define VIDEO_CONTROL_dwFrameInterval (1 << 0)
++#define VIDEO_CONTROL_wKeyFrameRate   (1 << 1)
++#define VIDEO_CONTROL_wPFrameRate     (1 << 2)
++#define VIDEO_CONTROL_wCompQuality    (1 << 3)
++#define VIDEO_CONTROL_wCompWindowSize (1 << 4)
++
++#define VIDEO_CONTROL_TEST_AND_SET(bmHint, field, src, dst) \
++        ((VIDEO_CONTROL_##field & bmHint) ? dst->field = src->field : 0)
++
++typedef struct QEMU_PACKED VideoStreamingControl {
++    uint16_t bmHint;
++    uint8_t bFormatIndex;
++    uint8_t bFrameIndex;
++    uint32_t dwFrameInterval;
++    uint16_t wKeyFrameRate;
++    uint16_t wPFrameRate;
++    uint16_t wCompQuality;
++    uint16_t wCompWindowSize;
++    uint16_t wDelay;
++    uint32_t dwMaxVideoFrameSize;
++    uint32_t dwMaxPayloadTransferSize;
++    uint32_t dwClockFrequency;
++    uint8_t bmFramingInfo;
++    uint8_t bPreferedVersion;
++    uint8_t bMinVersion;
++    uint8_t bMaxVersion;
++    uint8_t bUsage;
++    uint8_t bBitDepthLuma;
++    uint8_t bmSettings;
++    uint8_t bMaxNumberOfRefFramesPlus1;
++    uint16_t bmRateControlModes;
++    uint16_t bmLayoutPerStream[4];
++} VideoStreamingControl;
++
++/* 2.4.3.3 Video and Still Image Payload Headers */
++#define PAYLOAD_HEADER_FID (1 << 0)
++#define PAYLOAD_HEADER_EOF (1 << 1)
++#define PAYLOAD_HEADER_PTS (1 << 2)
++#define PAYLOAD_HEADER_SCR (1 << 3)
++#define PAYLOAD_HEADER_RES (1 << 4)
++#define PAYLOAD_HEADER_STI (1 << 5)
++#define PAYLOAD_HEADER_ERR (1 << 6)
++#define PAYLOAD_HEADER_EOH (1 << 7)
++
++typedef struct QEMU_PACKED VideoImagePayloadHeader {
++    uint8_t bHeaderLength;
++    uint8_t bmHeaderInfo;
++    uint32_t dwPresentationTime;
++    /* 6 bytes scrSourceClock */
++    uint32_t dwStc; /* D31..D0 */
++    uint16_t bmSof; /* D42..D32 */
++} VideoImagePayloadHeader;
++
++/* 2.4.2.2 Status Interrupt Endpoint */
++#define STATUS_INTERRUPT_CONTROL   0x1
++#define STATUS_INTERRUPT_STREAMING 0x2
++
++#define STATUS_CONTROL_VALUE_CHANGE   0x00
++#define STATUS_CONTROL_INFO_CHANGE    0x01
++#define STATUS_CONTROL_FAILURE_CHANGE 0x02
++#define STATUS_CONTROL_MIN_CHANGE     0x03
++#define STATUS_CONTROL_MAX_CHANGE     0x04
++
++typedef struct QEMU_PACKED VideoControlStatus {
++    uint8_t bStatusType;
++    uint8_t bOriginator;
++    uint8_t bEvent;
++    uint8_t bSelector;
++    uint8_t bAttribute;
++    uint8_t bValue[4];
++} VideoControlStatus;
++
++#endif
+diff --git a/include/hw/core/qdev-properties-system.h b/include/hw/core/qdev-properties-system.h
+index 2cbea16d61..7dd0d8a829 100644
+--- a/include/hw/core/qdev-properties-system.h
++++ b/include/hw/core/qdev-properties-system.h
+@@ -122,4 +122,7 @@ extern const PropertyInfo qdev_prop_virtio_gpu_output_list;
+     DEFINE_PROP(_name, _state, _field, qdev_prop_virtio_gpu_output_list, \
+                 VirtIOGPUOutputList *)
+ 
++extern const PropertyInfo qdev_prop_videodev;
++#define DEFINE_PROP_VIDEODEV(_n, _s, _f) DEFINE_PROP(_n, _s, _f, qdev_prop_videodev, Videodev *)
++
+ #endif
+diff --git a/include/hw/usb/usb.h b/include/hw/usb/usb.h
+index cbd4711933..046ba57ef9 100644
+--- a/include/hw/usb/usb.h
++++ b/include/hw/usb/usb.h
+@@ -76,6 +76,8 @@
+ #define USB_CLASS_HID                   3
+ #define USB_CLASS_PHYSICAL              5
+ #define USB_CLASS_STILL_IMAGE           6
++#define USB_CLASS_VIDEO 0x0e
++#define USB_CLASS_MISCELLANEOUS 0xef
+ #define USB_CLASS_PRINTER               7
+ #define USB_CLASS_MASS_STORAGE          8
+ #define USB_CLASS_HUB                   9
+diff --git a/include/hw/usb/video.h b/include/hw/usb/video.h
+new file mode 100644
+index 0000000000..5a3f78d1d9
+--- /dev/null
++++ b/include/hw/usb/video.h
+@@ -0,0 +1,303 @@
++#ifndef HW_USB_VIDEO_H
++#define HW_USB_VIDEO_H
++
++/* Base on UVC specification 1.5 */
++
++/* A.2. Video Interface Subclass Codes */
++#define SC_UNDEFINED                  0x00
++#define SC_VIDEOCONTROL               0x01
++#define SC_VIDEOSTREAMING             0x02
++#define SC_VIDEO_INTERFACE_COLLECTION 0x03
++
++/* A.3. Video Interface Protocol Codes */
++#define PC_PROTOCOL_UNDEFINED 0x00
++#define PC_PROTOCOL_15        0x01
++
++/* A.4. Video Class-Specific Descriptor Types */
++#define CS_UNDEFINED     0x20
++#define CS_DEVICE        0x21
++#define CS_CONFIGURATION 0x22
++#define CS_STRING        0x23
++#define CS_INTERFACE     0x24
++#define CS_ENDPOINT      0x25
++
++/* A.5. Video Class-Specific VC Interface Descriptor Subtypes */
++#define VC_DESCRIPTOR_UNDEFINED 0x00
++#define VC_HEADER               0x01
++#define VC_INPUT_TERMINAL       0x02
++#define VC_OUTPUT_TERMINAL      0x03
++#define VC_SELECTOR_UNIT        0x04
++#define VC_PROCESSING_UNIT      0x05
++#define VC_EXTENSION_UNIT       0x06
++#define VC_ENCODING_UNIT        0x07
++
++/* A.6. Video Class-Specific VS Interface Descriptor Subtypes */
++#define VS_UNDEFINED             0x00
++#define VS_INPUT_HEADER          0x01
++#define VS_OUTPUT_HEADER         0x02
++#define VS_STILL_IMAGE_FRAME     0x03
++#define VS_FORMAT_UNCOMPRESSED   0x04
++#define VS_FRAME_UNCOMPRESSED    0x05
++#define VS_FORMAT_MJPEG          0x06
++#define VS_FRAME_MJPEG           0x07
++#define VS_FORMAT_MPEG2TS        0x0A
++#define VS_FORMAT_DV             0x0C
++#define VS_COLORFORMAT           0x0D
++#define VS_FORMAT_FRAME_BASED    0x10
++#define VS_FRAME_FRAME_BASED     0x11
++#define VS_FORMAT_STREAM_BASED   0x12
++#define VS_FORMAT_H264           0x13
++#define VS_FRAME_H264            0x14
++#define VS_FORMAT_H264_SIMULCAST 0x15
++#define VS_FORMAT_VP8            0x16
++#define VS_FRAME_VP8             0x17
++#define VS_FORMAT_VP8_SIMULCAST  0x18
++
++/* A.7. Video Class-Specific Endpoint Descriptor Subtypes */
++#define EP_UNDEFINED 0x00
++#define EP_GENERAL   0x01
++#define EP_ENDPOINT  0x02
++#define EP_INTERRUPT 0x03
++
++/* A.8. Video Class-Specific Request Codes */
++#define RC_UNDEFINED 0x00
++#define SET_CUR      0x01
++#define SET_CUR_ALL  0x11
++#define GET_CUR      0x81
++#define GET_MIN      0x82
++#define GET_MAX      0x83
++#define GET_RES      0x84
++#define GET_LEN      0x85
++#define GET_INFO     0x86
++#define GET_DEF      0x87
++#define GET_CUR_ALL  0x91
++#define GET_MIN_ALL  0x92
++#define GET_MAX_ALL  0x93
++#define GET_RES_ALL  0x94
++#define GET_DEF_ALL  0x97
++
++/* 4.1.2 Get Request: Defined Bits Containing Capabilities of the Control */
++#define CONTROL_CAP_GET          (1 << 0)
++#define CONTROL_CAP_SET          (1 << 1)
++#define CONTROL_CAP_DISABLED     (1 << 2)
++#define CONTROL_CAP_AUTOUPDATE   (1 << 3)
++#define CONTROL_CAP_ASYNCHRONOUS (1 << 4)
++
++/* 4.2.1.2 Request Error Code Control */
++#define VC_ERROR_NOT_READY                  0x01
++#define VC_ERROR_WRONG_STATE                0x02
++#define VC_ERROR_POWER                      0x03
++#define VC_ERROR_OUT_OF_RANGE               0x04
++#define VC_ERROR_INVALID_UNIT               0x05
++#define VC_ERROR_INVALID_CONTROL            0x06
++#define VC_ERROR_INVALID_REQUEST            0x07
++#define VC_ERROR_INVALID_VALUE_WITHIN_RANGE 0x08
++
++/* A.9.1. VideoControl Interface Control Selectors */
++#define VC_CONTROL_UNDEFINED          0x00
++#define VC_VIDEO_POWER_MODE_CONTROL   0x01
++#define VC_REQUEST_ERROR_CODE_CONTROL 0x02
++
++/* A.9.2. Terminal Control Selectors */
++#define TE_CONTROL_UNDEFINED 0x00
++
++/* A.9.3. Selector Unit Control Selectors */
++#define SU_CONTROL_UNDEFINED    0x00
++#define SU_INPUT_SELECT_CONTROL 0x01
++
++/* A.9.4. Camera Terminal Control Selectors */
++#define CT_CONTROL_UNDEFINED              0x00
++#define CT_SCANNING_MODE_CONTROL          0x01
++#define CT_AE_MODE_CONTROL                0x02
++#define CT_AE_PRIORITY_CONTROL            0x03
++#define CT_EXPOSURE_TIME_ABSOLUTE_CONTROL 0x04
++#define CT_EXPOSURE_TIME_RELATIVE_CONTROL 0x05
++#define CT_FOCUS_ABSOLUTE_CONTROL         0x06
++#define CT_FOCUS_RELATIVE_CONTROL         0x07
++#define CT_FOCUS_AUTO_CONTROL             0x08
++#define CT_IRIS_ABSOLUTE_CONTROL          0x09
++#define CT_IRIS_RELATIVE_CONTROL          0x0A
++#define CT_ZOOM_ABSOLUTE_CONTROL          0x0B
++#define CT_ZOOM_RELATIVE_CONTROL          0x0C
++#define CT_PANTILT_ABSOLUTE_CONTROL       0x0D
++#define CT_PANTILT_RELATIVE_CONTROL       0x0E
++#define CT_ROLL_ABSOLUTE_CONTROL          0x0F
++#define CT_ROLL_RELATIVE_CONTROL          0x10
++#define CT_PRIVACY_CONTROL                0x11
++#define CT_FOCUS_SIMPLE_CONTROL           0x12
++#define CT_WINDOW_CONTROL                 0x13
++#define CT_REGION_OF_INTEREST_CONTROL     0x14
++
++/* A.9.5. Processing Unit Control Selectors */
++#define PU_CONTROL_UNDEFINED                      0x00
++#define PU_BACKLIGHT_COMPENSATION_CONTROL         0x01
++#define PU_BRIGHTNESS_CONTROL                     0x02
++#define PU_CONTRAST_CONTROL                       0x03
++#define PU_GAIN_CONTROL                           0x04
++#define PU_POWER_LINE_FREQUENCY_CONTROL           0x05
++#define PU_HUE_CONTROL                            0x06
++#define PU_SATURATION_CONTROL                     0x07
++#define PU_SHARPNESS_CONTROL                      0x08
++#define PU_GAMMA_CONTROL                          0x09
++#define PU_WHITE_BALANCE_TEMPERATURE_CONTROL      0x0A
++#define PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL 0x0B
++#define PU_WHITE_BALANCE_COMPONENT_CONTROL        0x0C
++#define PU_WHITE_BALANCE_COMPONENT_AUTO_CONTROL   0x0D
++#define PU_DIGITAL_MULTIPLIER_CONTROL             0x0E
++#define PU_DIGITAL_MULTIPLIER_LIMIT_CONTROL       0x0F
++#define PU_HUE_AUTO_CONTROL                       0x10
++#define PU_ANALOG_VIDEO_STANDARD_CONTROL          0x11
++#define PU_ANALOG_LOCK_STATUS_CONTROL             0x12
++#define PU_CONTRAST_AUTO_CONTROL                  0x13
++#define PU_MAX                                    0x14 /* self defined */
++
++/* 3.7.2.5 Processing Unit Descriptor bmControl bits */
++#define PU_CONTRL_BRIGHTNESS                     (1 << 0)
++#define PU_CONTRL_CONTRAST                       (1 << 1)
++#define PU_CONTRL_HUE                            (1 << 2)
++#define PU_CONTRL_SATURATION                     (1 << 3)
++#define PU_CONTRL_SHARPNESS                      (1 << 4)
++#define PU_CONTRL_GAMMA                          (1 << 5)
++#define PU_CONTRL_WHITE_BALANCE_TEMPERATURE      (1 << 6)
++#define PU_CONTRL_WHITE_BALANCE_COMPONENT        (1 << 7)
++#define PU_CONTRL_BACKLIGHT_COMPENSATION         (1 << 8)
++#define PU_CONTRL_GAIN                           (1 << 9)
++#define PU_CONTRL_POWER_LINE_FREQUENCY           (1 << 10)
++#define PU_CONTRL_HUE_AUTO                       (1 << 11)
++#define PU_CONTRL_WHITE_BALANCE_TEMPERATURE_AUTO (1 << 12)
++#define PU_CONTRL_WHITE_BALANCE_COMPONENT_AUTO   (1 << 13)
++#define PU_CONTRL_DIGITAL_MULTIPLIER             (1 << 14)
++#define PU_CONTRL_DIGITAL_MULTIPLIER_LIMIT       (1 << 15)
++#define PU_CONTRL_ANALOG_VIDEO_STANDARD          (1 << 16)
++#define PU_CONTRL_ANALOG_VIDEO_LOCK_STATUS       (1 << 17)
++#define PU_CONTRL_CONTRAST_AUTO                  (1 << 18)
++
++/* A.9.6. Encoding Unit Control Selectors */
++#define EU_CONTROL_UNDEFINED           0x00
++#define EU_SELECT_LAYER_CONTROL        0x01
++#define EU_PROFILE_TOOLSET_CONTROL     0x02
++#define EU_VIDEO_RESOLUTION_CONTROL    0x03
++#define EU_MIN_FRAME_INTERVAL_CONTROL  0x04
++#define EU_SLICE_MODE_CONTROL          0x05
++#define EU_RATE_CONTROL_MODE_CONTROL   0x06
++#define EU_AVERAGE_BITRATE_CONTROL     0x07
++#define EU_CPB_SIZE_CONTROL            0x08
++#define EU_PEAK_BIT_RATE_CONTROL       0x09
++#define EU_QUANTIZATION_PARAMS_CONTROL 0x0A
++#define EU_SYNC_REF_FRAME_CONTROL      0x0B
++#define EU_LTR_BUFFER_ CONTROL         0x0C
++#define EU_LTR_PICTURE_CONTROL         0x0D
++#define EU_LTR_VALIDATION_CONTROL      0x0E
++#define EU_LEVEL_IDC_LIMIT_CONTROL     0x0F
++#define EU_SEI_PAYLOADTYPE_CONTROL     0x10
++#define EU_QP_RANGE_CONTROL            0x11
++#define EU_PRIORITY_CONTROL            0x12
++#define EU_START_OR_STOP_LAYER_CONTROL 0x13
++#define EU_ERROR_RESILIENCY_CONTROL    0x14
++
++/* A.9.8. VideoStreaming Interface Control Selectors */
++#define VS_CONTROL_UNDEFINED            0x00
++#define VS_PROBE_CONTROL                0x01
++#define VS_COMMIT_CONTROL               0x02
++#define VS_STILL_PROBE_CONTROL          0x03
++#define VS_STILL_COMMIT_CONTROL         0x04
++#define VS_STILL_IMAGE_TRIGGER_CONTROL  0x05
++#define VS_STREAM_ERROR_CODE_CONTROL    0x06
++#define VS_GENERATE_KEY_FRAME_CONTROL   0x07
++#define VS_UPDATE_FRAME_SEGMENT_CONTROL 0x08
++#define VS_SYNCH_DELAY_CONTROL          0x09
++
++/* B.1. USB Terminal Types */
++#define TT_VENDOR_SPECIFIC 0x0100
++#define TT_STREAMING       0x0101
++
++/* B.2. Input Terminal Types */
++#define ITT_VENDOR_SPECIFIC       0x0200
++#define ITT_CAMERA                0x0201
++#define ITT_MEDIA_TRANSPORT_INPUT 0x0202
++
++/* B.3. Output Terminal Types */
++#define OTT_VENDOR_SPECIFIC        0x0300
++#define OTT_DISPLAY                0x0301
++#define OTT_MEDIA_TRANSPORT_OUTPUT 0x0302
++
++/* B.4. External Terminal Types */
++#define EXTERNAL_VENDOR_SPECIFIC 0x0400
++#define COMPOSITE_CONNECTOR      0x0401
++#define SVIDEO_CONNECTOR         0x0402
++#define COMPONENT_CONNECTOR      0x0403
++
++/* 4.3.1.1. Video Probe and Commit Controls */
++#define VIDEO_CONTROL_dwFrameInterval (1 << 0)
++#define VIDEO_CONTROL_wKeyFrameRate   (1 << 1)
++#define VIDEO_CONTROL_wPFrameRate     (1 << 2)
++#define VIDEO_CONTROL_wCompQuality    (1 << 3)
++#define VIDEO_CONTROL_wCompWindowSize (1 << 4)
++
++#define VIDEO_CONTROL_TEST_AND_SET(bmHint, field, src, dst) \
++        ((VIDEO_CONTROL_##field & bmHint) ? dst->field = src->field : 0)
++
++typedef struct QEMU_PACKED VideoStreamingControl {
++    uint16_t bmHint;
++    uint8_t bFormatIndex;
++    uint8_t bFrameIndex;
++    uint32_t dwFrameInterval;
++    uint16_t wKeyFrameRate;
++    uint16_t wPFrameRate;
++    uint16_t wCompQuality;
++    uint16_t wCompWindowSize;
++    uint16_t wDelay;
++    uint32_t dwMaxVideoFrameSize;
++    uint32_t dwMaxPayloadTransferSize;
++    uint32_t dwClockFrequency;
++    uint8_t bmFramingInfo;
++    uint8_t bPreferedVersion;
++    uint8_t bMinVersion;
++    uint8_t bMaxVersion;
++    uint8_t bUsage;
++    uint8_t bBitDepthLuma;
++    uint8_t bmSettings;
++    uint8_t bMaxNumberOfRefFramesPlus1;
++    uint16_t bmRateControlModes;
++    uint16_t bmLayoutPerStream[4];
++} VideoStreamingControl;
++
++/* 2.4.3.3 Video and Still Image Payload Headers */
++#define PAYLOAD_HEADER_FID (1 << 0)
++#define PAYLOAD_HEADER_EOF (1 << 1)
++#define PAYLOAD_HEADER_PTS (1 << 2)
++#define PAYLOAD_HEADER_SCR (1 << 3)
++#define PAYLOAD_HEADER_RES (1 << 4)
++#define PAYLOAD_HEADER_STI (1 << 5)
++#define PAYLOAD_HEADER_ERR (1 << 6)
++#define PAYLOAD_HEADER_EOH (1 << 7)
++
++typedef struct QEMU_PACKED VideoImagePayloadHeader {
++    uint8_t bHeaderLength;
++    uint8_t bmHeaderInfo;
++    uint32_t dwPresentationTime;
++    /* 6 bytes scrSourceClock */
++    uint32_t dwStc; /* D31..D0 */
++    uint16_t bmSof; /* D42..D32 */
++} VideoImagePayloadHeader;
++
++/* 2.4.2.2 Status Interrupt Endpoint */
++#define STATUS_INTERRUPT_CONTROL   0x1
++#define STATUS_INTERRUPT_STREAMING 0x2
++
++#define STATUS_CONTROL_VALUE_CHANGE   0x00
++#define STATUS_CONTROL_INFO_CHANGE    0x01
++#define STATUS_CONTROL_FAILURE_CHANGE 0x02
++#define STATUS_CONTROL_MIN_CHANGE     0x03
++#define STATUS_CONTROL_MAX_CHANGE     0x04
++
++typedef struct QEMU_PACKED VideoControlStatus {
++    uint8_t bStatusType;
++    uint8_t bOriginator;
++    uint8_t bEvent;
++    uint8_t bSelector;
++    uint8_t bAttribute;
++    uint8_t bValue[4];
++} VideoControlStatus;
++
++#endif
+diff --git a/meson.build b/meson.build
+index 4fa0b99332..6085dbbf86 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2291,6 +2291,20 @@ if not get_option('libdw').auto() or \
+                        required: get_option('libdw'))
+ endif
+ 
++gstreamer = not_found
++gstreamer_app = not_found
++if not get_option('gstreamer').auto() or (host_os == 'linux' and have_system)
++  gstreamer = dependency('gstreamer-1.0', required: get_option('gstreamer'),
++                         method: 'pkg-config')
++  gstreamer_app = dependency('gstreamer-app-1.0', required: get_option('gstreamer'),
++                             method: 'pkg-config')
++endif
++
++v4l2 = not_found
++if not get_option('v4l2').auto() or (host_os == 'linux' and have_system)
++  v4l2 = declare_dependency()
++endif
++
+ #################
+ # config-host.h #
+ #################
+@@ -2340,6 +2354,16 @@ endif
+ config_host_data.set('CONFIG_AUDIO_DRIVERS',
+                      '"' + '", "'.join(audio_drivers_selected) + '", ')
+ 
++if have_system
++  video_backend_available = {
++    'gstreamer': gstreamer.found() and gstreamer_app.found(),
++    'v4l2': v4l2.found(),
++  }
++  foreach k, v: video_backend_available
++    config_host_data.set('CONFIG_VIDEO_' + k.to_upper(), v)
++  endforeach
++endif
++
+ have_host_block_device = (host_os != 'darwin' or
+     cc.has_header('IOKit/storage/IOMedia.h'))
+ 
+@@ -3778,6 +3802,7 @@ subdir('io')
+ subdir('chardev')
+ subdir('fsdev')
+ subdir('dump')
++subdir('video')
+ subdir('accel')
+ 
+ subdir('backends')
+@@ -5000,6 +5025,12 @@ summary_info += {'netmap support':    have_netmap}
+ summary_info += {'l2tpv3 support':    have_l2tpv3}
+ summary(summary_info, bool_yn: true, section: 'Network backends')
+ 
++# Video backends
++summary_info = {}
++summary_info += {'gstreamer support':     gstreamer.found() and gstreamer_app.found()}
++summary_info += {'v4l2 support':          v4l2}
++summary(summary_info, bool_yn: true, section: 'Video backends')
++
+ # Libraries
+ summary_info = {}
+ summary_info += {'libtasn1':          tasn1}
+diff --git a/meson_options.txt b/meson_options.txt
+index 6c2de6296f..f181a82a6c 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -485,3 +485,6 @@ option('tcg_tests_cross_cc_xtensaeb', type: 'string',
+        description: 'cc for xtensaeb tcg tests')
+ option('tcg_tests_cross_cflags_xtensaeb', type: 'string',
+        description: 'cflags for xtensaeb tcg tests')
++
++option('gstreamer', type: 'feature', value: 'disabled')
++option('v4l2', type: 'feature', value: 'auto')
+diff --git a/qemu-options.hx b/qemu-options.hx
+index 2f6863180b..647ce75618 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -1128,6 +1128,8 @@ SRST
+         ``qemu.wav``.
+ ERST
+ 
++DEF("videodev", HAS_ARG, QEMU_OPTION_videodev, "-videodev v4l2,id=id,device=path\n", QEMU_ARCH_ALL)
++
+ DEF("device", HAS_ARG, QEMU_OPTION_device,
+     "-device driver[,prop=value[,...]]\n"
+     "                add device (based on driver)\n"
+diff --git a/system/vl.c b/system/vl.c
+index 468a9fc247..af19b4527f 100644
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "video/video.h"
+ #include "qemu/help-texts.h"
+ #include "qemu/datadir.h"
+ #include "qemu/units.h"
+@@ -514,6 +515,16 @@ static QemuOptsList qemu_action_opts = {
+     },
+ };
+ 
++static QemuOptsList qemu_videodev_opts = {
++    .name = "videodev",
++    .implied_opt_name = "backend",
++    .head = QTAILQ_HEAD_INITIALIZER(qemu_videodev_opts.head),
++    .desc = {
++        /* options are defined in the videodev backends */
++        { /* end of list */ }
++    },
++};
++
+ const char *qemu_get_vm_name(void)
+ {
+     return qemu_name;
+@@ -1238,6 +1249,20 @@ static int chardev_init_func(void *opaque, QemuOpts *opts, Error **errp)
+     return 0;
+ }
+ 
++static int videodev_init_func(void *opaque, QemuOpts *opts, Error **errp)
++{
++    Error *local_err = NULL;
++
++    if (!qemu_videodev_new_from_opts(opts, &local_err)) {
++        if (local_err) {
++            error_propagate(errp, local_err);
++            return -1;
++        }
++        exit(0);
++    }
++    return 0;
++}
++
+ #ifdef CONFIG_VIRTFS
+ static int fsdev_init_func(void *opaque, QemuOpts *opts, Error **errp)
+ {
+@@ -2086,6 +2111,9 @@ static void qemu_create_early_backends(void)
+     if (default_audio) {
+         audio_create_default_audiodevs();
+     }
++
++    qemu_opts_foreach(qemu_find_opts("videodev"),
++                      videodev_init_func, NULL, &error_fatal);
+ }
+ 
+ 
+@@ -2906,6 +2934,7 @@ void qemu_init(int argc, char **argv)
+     qemu_add_opts(&qemu_semihosting_config_opts);
+     qemu_add_opts(&qemu_fw_cfg_opts);
+     qemu_add_opts(&qemu_action_opts);
++    qemu_add_opts(&qemu_videodev_opts);
+     qemu_add_run_with_opts();
+     module_call_init(MODULE_INIT_OPTS);
+ 
+@@ -3751,7 +3780,15 @@ void qemu_init(int argc, char **argv)
+                 break;
+             }
+ #endif /* CONFIG_POSIX */
+-
++#if defined(CONFIG_LINUX)
++            case QEMU_OPTION_videodev:
++                opts = qemu_opts_parse_noisily(qemu_find_opts("videodev"),
++                                               optarg, true);
++                if (!opts) {
++                    exit(1);
++                }
++                break;
++#endif /* CONFIG_LINUX */
+             default:
+                 error_report("Option not supported in this build");
+                 exit(1);
+diff --git a/video/gstreamer-common.h b/video/gstreamer-common.h
+new file mode 100644
+index 0000000000..1163755109
+--- /dev/null
++++ b/video/gstreamer-common.h
+@@ -0,0 +1,38 @@
++#ifndef QEMU_VIDEO_GSTREAMER_COMMON_H
++#define QEMU_VIDEO_GSTREAMER_COMMON_H
++
++#define TYPE_VIDEODEV_GSTREAMER TYPE_VIDEODEV"-gstreamer"
++
++#include <gst/gst.h>
++#include <gst/app/gstappsink.h>
++
++/*
++ * GStreamer pipeline:
++ *
++ * <------------------- qemu-cmdline -------------------><--- qemu-runtime --->
++ * [source] -> [converter #1] -> ... -> [converter #n] -> capsfilter -> appsink
++ */
++struct GStreamerVideodev {
++
++    Videodev parent;
++
++    GstElement *pipeline; // gstreamer pipeline
++    GstElement *head;     // first element of pipeline (source)
++    GstElement *tail;     // last element of cmdline pipeline
++    GstElement *filter;   // dynamically generated capsfilter
++    GstElement *sink;     // dynamnically generated appsink
++
++    struct GStreamerVideoFrame {
++        GstSample *sample;
++        GstBuffer *buffer;
++        GstMapInfo map_info;
++    } current_frame;
++};
++typedef struct GStreamerVideodev GStreamerVideodev;
++
++DECLARE_INSTANCE_CHECKER(GStreamerVideodev, GSTREAMER_VIDEODEV, TYPE_VIDEODEV_GSTREAMER)
++
++void video_gstreamer_class_init(ObjectClass *oc, void *data);
++char *video_gstreamer_qemu_opt_get(QemuOpts *opts, const char *name);
++
++#endif /* QEMU_VIDEO_GSTREAMER_COMMON_H */
+diff --git a/video/gstreamer.c b/video/gstreamer.c
+new file mode 100644
+index 0000000000..800a5af2af
+--- /dev/null
++++ b/video/gstreamer.c
+@@ -0,0 +1,574 @@
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/qmp/qerror.h"
++#include "qemu/option.h"
++#include "video/video.h"
++#include "video/gstreamer-common.h"
++
++typedef struct {
++    const char *format;
++    uint32_t fourcc;
++} FormatFourCC;
++
++FormatFourCC formatFourCCMap[] = {
++    {"YUY2", QEMU_VIDEO_PIX_FMT_YUYV},
++};
++
++typedef struct VideoGStreamerCtrl {
++    VideoControlType q;
++    const char *v;
++} VideoGStreamerCtrl;
++
++static VideoGStreamerCtrl video_gstreamer_ctrl_table[] = {
++    {
++        .q = VideoControlTypeBrightness,
++        .v = "brightness"
++    },
++    {
++        .q = VideoControlTypeContrast,
++        .v = "contrast"
++    },
++    {
++        .q = VideoControlTypeHue,
++        .v = "hue"
++    },
++    {
++        .q = VideoControlTypeSaturation,
++        .v = "saturation"
++    }
++};
++
++static const char *video_qemu_control_to_gstreamer(VideoControlType type)
++{
++    for (int i = 0; i < ARRAY_SIZE(video_gstreamer_ctrl_table); i++) {
++
++        if (video_gstreamer_ctrl_table[i].q == type) {
++            return video_gstreamer_ctrl_table[i].v;
++        }
++    }
++
++    return NULL;
++}
++
++static GstElement *video_gstreamer_pipeline_head(GstElement *tail)
++{
++    GstElement *current = tail;
++
++    while (true) {
++
++        GstPad *sink_pad, *peer_pad;
++        GstElement *prev;
++
++        sink_pad = gst_element_get_static_pad(current, "sink");
++        if (!sink_pad) {
++            /* no sink pad - source/head found */
++            break;
++        }
++
++        if (!gst_pad_is_linked(sink_pad)) {
++            /* unlinked sink pad - not a proper source */
++            gst_object_unref(sink_pad);
++            return NULL;
++        }
++
++        peer_pad = gst_pad_get_peer(sink_pad);
++        gst_object_unref(sink_pad);
++        if (!peer_pad) {
++            /* broken pipeline? */
++            return NULL;
++        }
++
++        prev = gst_pad_get_parent_element(peer_pad);
++        gst_object_unref(peer_pad);
++        if (!prev) {
++            /* broken pipeline? */
++            return NULL;
++        }
++
++        current = prev;
++    }
++
++    return current;
++}
++
++char *video_gstreamer_qemu_opt_get(QemuOpts *opts, const char *name)
++{
++    const char *qemu_opt = qemu_opt_get(opts, name);
++
++    /*
++     * QEMU's option parser forbids ',' inside option values,
++     * making it hard to pass full GStreamer pipelines over the cmdline.
++     *
++     * Users replace ',' with '^' as a workaround. This function reverses
++     * that replacement to restore the original pipeline.
++     *
++     * Use it whenever you would expect ',' within your option value.
++     */
++
++    if (qemu_opt == NULL) {
++        return NULL;
++    }
++
++    char *sanitized_opt = g_strdup(qemu_opt);
++    g_strdelimit(sanitized_opt, "^", ',');
++    return sanitized_opt;
++}
++
++static int video_gstreamer_parse(Videodev *vd, QemuOpts *opts, Error **errp)
++{
++    GStreamerVideodev *gv = GSTREAMER_VIDEODEV(vd);
++    char *pipeline = video_gstreamer_qemu_opt_get(opts, "pipeline");
++    GstPad *tail_src_pad;
++    GError *error = NULL;
++
++    if (pipeline == NULL) {
++        vd_error_setg(vd, errp, QERR_MISSING_PARAMETER, "pipeline");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    if (!gst_is_initialized())
++        gst_init(NULL, NULL);
++
++    gv->pipeline = gst_parse_bin_from_description(pipeline, false, &error);
++    g_free(pipeline);
++    if (error) {
++        vd_error_setg(vd, errp, "unable to parse pipeline: %s", error->message);
++        return VIDEODEV_RC_ERROR;
++    }
++
++    tail_src_pad = gst_bin_find_unlinked_pad(GST_BIN(gv->pipeline), GST_PAD_SRC);
++    if (!tail_src_pad) {
++        vd_error_setg(vd, errp, "pipeline has no unlinked src pad");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gv->tail = gst_pad_get_parent_element(tail_src_pad);
++    gst_object_unref(tail_src_pad);
++    if (!gv->tail) {
++        vd_error_setg(vd, errp, "failed to get pipeline's tail element");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gv->head = video_gstreamer_pipeline_head(gv->tail);
++    if (!gv->head) {
++        vd_error_setg(vd, errp, "failed to get pipeline's head element");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gv->filter = gst_element_factory_make("capsfilter", "filter");
++    if (!gv->filter) {
++        vd_error_setg(vd, errp, "failed to create capsfilter");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gst_bin_add(GST_BIN(gv->pipeline), gv->filter);
++
++    if (!gst_element_link(gv->tail, gv->filter)) {
++        vd_error_setg(vd, errp, "failed to link pipeline to capsfilter");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gv->sink = gst_element_factory_make("appsink", "sink");
++    if (!gv->sink) {
++        vd_error_setg(vd, errp, "failed to create appsink");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gst_bin_add(GST_BIN(gv->pipeline), gv->sink);
++
++    if (!gst_element_link(gv->filter, gv->sink)) {
++        vd_error_setg(vd, errp, "failed to link pipeline to appsink");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gst_element_set_state(gv->pipeline, GST_STATE_READY);
++    return VIDEODEV_RC_OK;
++}
++
++static uint32_t gst_format_to_fourcc(const char *format)
++{
++    if (!format) {
++        return 0;
++    }
++
++    for (int i = 0; i < ARRAY_SIZE(formatFourCCMap); i++) {
++
++        if (!strcmp(formatFourCCMap[i].format, format)) {
++            return formatFourCCMap[i].fourcc;
++        }
++    }
++
++    return 0;
++}
++
++static const char *gst_fourcc_to_format(const uint32_t fourcc) {
++
++    for (int i = 0; i < ARRAY_SIZE(formatFourCCMap); i++) {
++
++        if (formatFourCCMap[i].fourcc == fourcc) {
++            return formatFourCCMap[i].format;
++        }
++    }
++
++    return NULL;
++}
++
++static int video_gstreamer_enum_modes(Videodev *vd, Error **errp)
++{
++    GStreamerVideodev *gv = GSTREAMER_VIDEODEV(vd);
++    GstPad *tail_src_pad;
++    GstCaps *tail_src_caps;
++    const GstStructure *s;
++    uint32_t pixelformat;
++    VideoMode *mode;
++    VideoFramesize *frmsz;
++    VideoFramerate *frmival;
++
++    int i, j;
++    const gchar *name, *format;
++    const GValue *width, *height, *framerates;
++
++    tail_src_pad = gst_element_get_static_pad(gv->tail, "src");
++    if (!tail_src_pad) {
++        vd_error_setg(vd, errp, "failed to get src pad");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    tail_src_caps = gst_pad_query_caps(tail_src_pad, NULL);
++    if (!tail_src_caps) {
++        vd_error_setg(vd, errp, "failed to get capabilities from src pad");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    for (i = 0; i < gst_caps_get_size(tail_src_caps); i++) {
++        s = gst_caps_get_structure(tail_src_caps, i);
++
++        name = gst_structure_get_name(s);
++        if (strcmp(name, "video/x-raw"))
++            continue;
++
++        format = gst_structure_get_string(s, "format");
++        if (!format)
++            continue;
++
++        pixelformat = gst_format_to_fourcc(format);
++        if (pixelformat == 0)
++            continue;
++
++        if (!gst_structure_has_field(s, "width"))
++            continue;
++
++        width = gst_structure_get_value(s, "width");
++
++        if (GST_VALUE_HOLDS_INT_RANGE(width))
++            continue;
++
++        if (!gst_structure_has_field(s, "height"))
++            continue;
++
++        height = gst_structure_get_value(s, "height");
++
++        if (GST_VALUE_HOLDS_INT_RANGE(height))
++            continue;
++
++        if (!gst_structure_has_field(s, "framerate"))
++            continue;
++
++        framerates = gst_structure_get_value(s, "framerate");
++
++        mode = NULL;
++        for (j = 0;j < vd->nmodes; j++) {
++            if (vd->modes[j].pixelformat == pixelformat) {
++                mode = &vd->modes[j];
++                break;
++            }
++        }
++
++        if (!mode) {
++            vd->nmodes++;
++            vd->modes = g_realloc(vd->modes, vd->nmodes * sizeof(VideoMode));
++            mode = &vd->modes[vd->nmodes - 1];
++            mode->pixelformat = pixelformat;
++            mode->framesizes = NULL;
++            mode->nframesize = 0;
++        }
++
++        mode->nframesize++;
++        mode->framesizes = g_realloc(mode->framesizes, mode->nframesize * sizeof(VideoFramesize));
++        frmsz = &mode->framesizes[mode->nframesize - 1];
++
++        frmsz->width = g_value_get_int(width);
++        frmsz->height = g_value_get_int(height);
++        frmsz->framerates = NULL;
++        frmsz->nframerate = 0;
++
++        if (GST_VALUE_HOLDS_LIST(framerates)) {
++            for (j = 0; j < gst_value_list_get_size(framerates); ++j) {
++                const GValue *value = gst_value_list_get_value(framerates, j);
++
++                if (GST_VALUE_HOLDS_FRACTION(value)) {
++
++                    frmsz->nframerate++;
++                    frmsz->framerates = g_realloc(frmsz->framerates, frmsz->nframerate * sizeof(VideoFramerate));
++                    frmival = &frmsz->framerates[frmsz->nframerate - 1];
++
++                    /* intentionally swapped */
++                    frmival->denominator = gst_value_get_fraction_numerator(value);
++                    frmival->numerator = gst_value_get_fraction_denominator(value);
++                }
++            }
++        } else if (GST_VALUE_HOLDS_FRACTION(framerates)) {
++
++            frmsz->nframerate++;
++            frmsz->framerates = g_realloc(frmsz->framerates, frmsz->nframerate * sizeof(VideoFramerate));
++            frmival = &frmsz->framerates[frmsz->nframerate - 1];
++
++            /* intentionally swapped */
++            frmival->denominator = gst_value_get_fraction_numerator(framerates);
++            frmival->numerator = gst_value_get_fraction_denominator(framerates);
++        }
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++static int video_gstreamer_set_options(Videodev *vd, Error **errp)
++{
++    GStreamerVideodev *gv = GSTREAMER_VIDEODEV(vd);
++    const char *pixformat;
++    GstCaps *caps;
++
++    if ((pixformat = gst_fourcc_to_format(vd->selected.mode->pixelformat)) == NULL) {
++
++        vd_error_setg(vd, errp, "unsupported pixelformat");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    caps = gst_caps_new_simple(
++        "video/x-raw",
++        "width",     G_TYPE_INT,        vd->selected.frmsz->width,
++        "height",    G_TYPE_INT,        vd->selected.frmsz->height,
++        "format",    G_TYPE_STRING,     pixformat,
++        "framerate", GST_TYPE_FRACTION, vd->selected.frmrt.denominator,
++                                        vd->selected.frmrt.numerator, NULL
++    );
++
++    if (caps == NULL) {
++
++        vd_error_setg(vd, errp, "failed to create new caps");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    g_object_set(gv->filter, "caps", caps, NULL);
++    gst_caps_unref(caps);
++
++    return VIDEODEV_RC_OK;
++}
++
++static int video_gstreamer_stream_on(Videodev *vd, Error **errp)
++{
++    GStreamerVideodev *gv = GSTREAMER_VIDEODEV(vd);
++    GstStateChangeReturn ret;
++
++    if (gv->pipeline == NULL) {
++
++        vd_error_setg(vd, errp, "GStreamer pipeline not initialized!");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    if (video_gstreamer_set_options(vd, errp) != VIDEODEV_RC_OK) {
++        return VIDEODEV_RC_ERROR;
++    }
++
++    ret = gst_element_set_state(gv->pipeline, GST_STATE_PLAYING);
++
++    if (ret == GST_STATE_CHANGE_FAILURE) {
++
++        vd_error_setg(vd, errp, "failed to start GStreamer pipeline!");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++static int video_gstreamer_stream_off(Videodev *vd, Error **errp)
++{
++    GStreamerVideodev *gv = GSTREAMER_VIDEODEV(vd);
++    GstStateChangeReturn ret;
++
++    if (gv->pipeline == NULL) {
++
++        vd_error_setg(vd, errp, "GStreamer pipeline not initialized!");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    ret = gst_element_set_state(gv->pipeline, GST_STATE_READY);
++
++    if (ret == GST_STATE_CHANGE_FAILURE) {
++
++        vd_error_setg(vd, errp, "failed to stop GStreamer pipeline!");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    return VIDEODEV_RC_OK;
++}
++__attribute__ ((used))
++static int video_gstreamer_claim_frame(Videodev *vd, Error **errp)
++{
++    GStreamerVideodev *gv = GSTREAMER_VIDEODEV(vd);
++    GstSample *sample;
++    GstBuffer *buffer;
++
++    if ((sample = gst_app_sink_try_pull_sample(GST_APP_SINK(gv->sink), 0)) == NULL) {
++
++        vd_error_setg(vd, errp, "appsink: underrun");
++        return VIDEODEV_RC_UNDERRUN;
++    }
++
++    if ((buffer = gst_sample_get_buffer(sample)) == NULL) {
++
++        gst_sample_unref(sample);
++        vd_error_setg(vd, errp, "could not retrieve sample buffer");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    if (gst_buffer_map(buffer, &gv->current_frame.map_info, GST_MAP_READ) != TRUE) {
++
++        gst_sample_unref(sample);
++        vd_error_setg(vd, errp, "could not map sample buffer");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gv->current_frame.sample     = sample;
++    gv->current_frame.buffer     = buffer;
++    //vd->current_frame.data       = (uint8_t*) gv->current_frame.map_info.data;
++    //vd->current_frame.bytes_left = gv->current_frame.map_info.size;
++
++    return VIDEODEV_RC_OK;
++}
++
++static int video_gstreamer_release_frame(Videodev *vd, Error **errp)
++{
++    GStreamerVideodev *gv = GSTREAMER_VIDEODEV(vd);
++
++    gst_buffer_unmap(gv->current_frame.buffer, &gv->current_frame.map_info);
++    gst_sample_unref(gv->current_frame.sample);
++
++    gv->current_frame.sample     = NULL;
++    gv->current_frame.buffer     = NULL;
++    //vd->current_frame.data       = NULL;
++    //vd->current_frame.bytes_left = 0;
++
++    return VIDEODEV_RC_OK;
++}
++
++static int video_gstreamer_probe_control(Videodev *vd, VideoGStreamerCtrl *ctrl, VideoControl *c)
++{
++    GStreamerVideodev *gv = GSTREAMER_VIDEODEV(vd);
++    GParamSpec *pspec;
++    GParamSpecInt *ispec;
++
++    /*
++     * Apparently there is no proper way to find out
++     * the real minimum and maximum of a video control.
++     *
++     * There is GParamSpec, but that one only gives us
++     * min and max of the underlying datatype.
++     *
++     * As a workaround, we could dynamically prope accepted
++     * values for a given control using g_object_get/g_object_set,
++     * but that might be an idea for the future.
++     */
++
++    pspec = g_object_class_find_property(G_OBJECT_GET_CLASS(gv->head), ctrl->v);
++
++    if (pspec == NULL) {
++        return VIDEODEV_RC_NOTSUP;
++    }
++
++    ispec = G_PARAM_SPEC_INT(pspec);
++
++    *c = (VideoControl) {
++
++        .type = ctrl->q,
++        .min  = ispec->minimum,
++        .max  = ispec->maximum,
++        .step = 1
++    };
++
++    g_object_get(G_OBJECT(gv->head), ctrl->v, &c->def, NULL);
++    return VIDEODEV_RC_OK;
++}
++
++static int video_gstreamer_enum_controls(Videodev *vd, Error **errp)
++{
++    for (int i = 0; i < ARRAY_SIZE(video_gstreamer_ctrl_table); i++) {
++
++        VideoGStreamerCtrl *ctrl;
++        VideoControl ctrl_buffer;
++
++        ctrl = &video_gstreamer_ctrl_table[i];
++
++        if (video_gstreamer_probe_control(vd, ctrl, &ctrl_buffer) != VIDEODEV_RC_OK) {
++            continue;
++        }
++
++        vd->ncontrols += 1;
++        vd->controls   = g_realloc(vd->controls, vd->ncontrols * sizeof(VideoControl));
++
++        vd->controls[vd->ncontrols - 1] = ctrl_buffer;
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++static int video_gstreamer_set_control(Videodev *vd, VideoControl *ctrl, Error **errp)
++{
++    GStreamerVideodev *gv = GSTREAMER_VIDEODEV(vd);
++    const char *property;
++    int value;
++
++    if ((property = video_qemu_control_to_gstreamer(ctrl->type)) == NULL) {
++
++        vd_error_setg(vd, errp, "invalid control property!");
++        return VIDEODEV_RC_INVAL;
++    }
++
++    g_object_set(G_OBJECT(gv->head), property, ctrl->cur, NULL);
++    g_object_get(G_OBJECT(gv->head), property, &value, NULL);
++
++    if (value != ctrl->cur) {
++
++        vd_error_setg(vd, errp, "could not apply new setting for '%s'", property);
++        return VIDEODEV_RC_INVAL;
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++void video_gstreamer_class_init(ObjectClass *oc, void *data)
++{
++    VideodevClass *vc = VIDEODEV_CLASS(oc);
++
++    vc->parse            = video_gstreamer_parse;
++    vc->enum_modes       = video_gstreamer_enum_modes;
++    vc->stream_on        = video_gstreamer_stream_on;
++    vc->stream_off       = video_gstreamer_stream_off;
++    vc->release_frame    = video_gstreamer_release_frame;
++    vc->enum_controls    = video_gstreamer_enum_controls;
++    vc->set_control      = video_gstreamer_set_control;
++}
++
++static const TypeInfo video_gstreamer_type_info = {
++    .name = TYPE_VIDEODEV_GSTREAMER,
++    .parent = TYPE_VIDEODEV,
++    .instance_size = sizeof(GStreamerVideodev),
++    .class_init = video_gstreamer_class_init,
++};
++
++static void register_types(void)
++{
++    type_register_static(&video_gstreamer_type_info);
++}
++
++type_init(register_types);
+diff --git a/video/libcamera.c b/video/libcamera.c
+new file mode 100644
+index 0000000000..43e51321b5
+--- /dev/null
++++ b/video/libcamera.c
+@@ -0,0 +1,128 @@
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/qmp/qerror.h"
++#include "qemu/option.h"
++#include "video/video.h"
++#include "video/gstreamer-common.h"
++
++#include <gst/gst.h>
++#include <gst/app/gstappsink.h>
++
++#define TYPE_VIDEODEV_LIBCAMERA TYPE_VIDEODEV"-libcamera"
++
++#define VIDEO_LIBCAMERA_PIPELINE_TEMPLATE \
++    "libcamerasrc name=qemu_src camera-name=\"%s\" ! capsfilter caps=\"%s\" ! videoconvert name=qemu_vc ! capsfilter name=qemu_cf ! appsink name=qemu_sink"
++
++struct LibcameraVideodev {
++
++    GStreamerVideodev parent;
++};
++typedef struct LibcameraVideodev LibcameraVideodev;
++
++DECLARE_INSTANCE_CHECKER(LibcameraVideodev, LIBCAMERA_VIDEODEV, TYPE_VIDEODEV_LIBCAMERA)
++
++static char *video_libcamera_pipeline_string(const char *cam_name, const char *caps)
++{
++    char *pipeline_desc = NULL;
++    size_t pipeline_template_len, pipeline_len;
++
++    pipeline_template_len = strlen(VIDEO_LIBCAMERA_PIPELINE_TEMPLATE) - 4; // minus '%s' (x2)
++    pipeline_len = strlen(cam_name) + strlen(caps) + pipeline_template_len + 1; // plus '\0'
++
++    pipeline_desc = g_malloc(pipeline_len * sizeof(char));
++    if (!pipeline_desc) {
++        return NULL;
++    }
++
++    sprintf(pipeline_desc, VIDEO_LIBCAMERA_PIPELINE_TEMPLATE, cam_name, caps);
++    return pipeline_desc;
++}
++
++static int video_libcamera_parse(Videodev *vd, QemuOpts *opts, Error **errp)
++{
++    LibcameraVideodev *lv = LIBCAMERA_VIDEODEV(vd);
++    GStreamerVideodev *gv = &lv->parent;
++    const char *cam_name = qemu_opt_get(opts, "camera-name");
++    char *caps = video_gstreamer_qemu_opt_get(opts, "caps");
++    char *pipeline_desc = NULL;
++    GError *error = NULL;
++
++    if (cam_name == NULL) {
++        vd_error_setg(vd, errp, QERR_MISSING_PARAMETER, "camera-name");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    if (caps == NULL) {
++        vd_error_setg(vd, errp, QERR_MISSING_PARAMETER, "caps");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    pipeline_desc = video_libcamera_pipeline_string(cam_name, caps);
++    g_free(caps);
++    if (!pipeline_desc) {
++        vd_error_setg(vd, errp, "memory allocation failure");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    if (!gst_is_initialized()) {
++        gst_init(NULL, NULL);
++    }
++
++    gv->pipeline = gst_parse_bin_from_description(pipeline_desc, false, &error);
++    g_free(pipeline_desc);
++    if (error) {
++        vd_error_setg(vd, errp, "unable to parse pipeline: %s", error->message);
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gv->head = gst_bin_get_by_name(GST_BIN(gv->pipeline), "qemu_src");
++    if (unlikely(!gv->head)) {
++        vd_error_setg(vd, errp, "qemu_src not found");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gv->tail = gst_bin_get_by_name(GST_BIN(gv->pipeline), "qemu_vc");
++    if (unlikely(!gv->tail)) {
++        vd_error_setg(vd, errp, "qemu_vc not found");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gv->filter = gst_bin_get_by_name(GST_BIN(gv->pipeline), "qemu_cf");
++    if (unlikely(!gv->filter)) {
++        vd_error_setg(vd, errp, "qemu_cf not found");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    gv->sink = gst_bin_get_by_name(GST_BIN(gv->pipeline), "qemu_sink");
++    if (unlikely(!gv->sink)) {
++        vd_error_setg(vd, errp, "qemu_sink not found");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++static void video_libcamera_class_init(ObjectClass *oc, void *data)
++{
++    VideodevClass *vc;
++    video_gstreamer_class_init(oc, data);
++
++    vc = VIDEODEV_CLASS(oc);
++
++    /* override GStreamer class methods */
++    vc->parse = video_libcamera_parse;
++}
++
++static const TypeInfo video_libcamera_type_info = {
++    .name = TYPE_VIDEODEV_LIBCAMERA,
++    .parent = TYPE_VIDEODEV_GSTREAMER,
++    .instance_size = sizeof(LibcameraVideodev),
++    .class_init = video_libcamera_class_init,
++};
++
++static void register_types(void)
++{
++    type_register_static(&video_libcamera_type_info);
++}
++
++type_init(register_types);
+diff --git a/video/meson.build b/video/meson.build
+new file mode 100644
+index 0000000000..daa2795ba9
+--- /dev/null
++++ b/video/meson.build
+@@ -0,0 +1,9 @@
++camera_jpeg = dependency('libturbojpeg', version: '>=3.0', required: false)
++camera_scale = dependency('libswscale', required: false)
++camera_avutil = dependency('libavutil', required: false)
++camera_deps = []
++if camera_jpeg.found() and camera_scale.found() and camera_avutil.found()
++  camera_deps += [declare_dependency(compile_args: ['-DOMVM_CAMERA_JPEG'],
++                                    dependencies: [camera_jpeg, camera_scale, camera_avutil])]
++endif
++system_ss.add(files('video.c', 'v4l2.c'), camera_deps)
+diff --git a/video/v4l2.c b/video/v4l2.c
+new file mode 100644
+index 0000000000..dbbb91576e
+--- /dev/null
++++ b/video/v4l2.c
+@@ -0,0 +1,865 @@
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/qmp/qerror.h"
++#include "qemu/option.h"
++#include "qemu/main-loop.h"
++#include "video/video.h"
++#include "hw/usb/trace.h"
++
++#include <linux/videodev2.h>
++#include <sys/ioctl.h>
++#ifdef OMVM_CAMERA_JPEG
++#include <turbojpeg.h>
++#include <libswscale/swscale.h>
++#endif
++
++#define TYPE_VIDEODEV_V4L2 TYPE_VIDEODEV"-v4l2"
++
++#define V4L2_BUFFER_MAX 16
++#define V4L2_BUFFER_DFL 4
++
++typedef struct V4l2Buffer {
++    uint8_t *addr;
++    uint32_t length;
++} V4l2Buffer;
++
++typedef struct V4l2VideoFrameMetaData {
++    int index;
++#ifdef OMVM_CAMERA_JPEG
++    uint8_t *jpeg;
++#endif
++} V4l2VideoFrameMetaData;
++
++struct V4l2Videodev {
++    Videodev parent;
++    int fd;
++    char* device_path;
++
++    uint8_t nbuffers;
++    V4l2Buffer buffers[V4L2_BUFFER_MAX];
++#ifdef OMVM_CAMERA_JPEG
++    tjhandle jpeg_encoder;
++    struct SwsContext *color_converter;
++    uint8_t *rgb;
++    uint32_t source_stride;
++#endif
++};
++typedef struct V4l2Videodev V4l2Videodev;
++
++DECLARE_INSTANCE_CHECKER(V4l2Videodev, V4L2_VIDEODEV, TYPE_VIDEODEV_V4L2)
++
++typedef struct VideoV4l2Ctrl {
++    VideoControlType q;
++    uint32_t v;
++} VideoV4l2Ctrl;
++
++static VideoV4l2Ctrl video_v4l2_ctrl_table[] = {
++    { .q = VideoControlTypeBrightness,
++      .v = V4L2_CID_BRIGHTNESS },
++    { .q = VideoControlTypeContrast,
++      .v = V4L2_CID_CONTRAST },
++    { .q = VideoControlTypeGain,
++      .v = V4L2_CID_GAIN },
++    { .q = VideoControlTypeGamma,
++      .v = V4L2_CID_GAMMA },
++    { .q = VideoControlTypeHue,
++      .v = V4L2_CID_HUE },
++    { .q = VideoControlTypeHueAuto,
++      .v = V4L2_CID_HUE_AUTO },
++    { .q = VideoControlTypeSaturation,
++      .v = V4L2_CID_SATURATION },
++    { .q = VideoControlTypeSharpness,
++      .v = V4L2_CID_SHARPNESS },
++    { .q = VideoControlTypeWhiteBalanceTemperature,
++      .v = V4L2_CID_WHITE_BALANCE_TEMPERATURE },
++};
++
++static uint32_t video_qemu_control_to_v4l2(VideoControlType type)
++{
++    for (int i = 0; i < ARRAY_SIZE(video_v4l2_ctrl_table); i++) {
++
++        if (video_v4l2_ctrl_table[i].q == type) {
++            return video_v4l2_ctrl_table[i].v;
++        }
++    }
++
++    return 0;
++}
++
++static VideoControlType video_v4l2_control_to_qemu(const uint32_t id)
++{
++    for (int i = 0; i < ARRAY_SIZE(video_v4l2_ctrl_table); i++) {
++
++        if (video_v4l2_ctrl_table[i].v == id) {
++            return video_v4l2_ctrl_table[i].q;
++        }
++    }
++
++    return VideoControlTypeMax;
++}
++
++static int video_v4l2_parse(Videodev *vd, QemuOpts *opts, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    const char *device = qemu_opt_get(opts, "device");
++
++    if (device == NULL) {
++
++        vd_error_setg(vd, errp, QERR_MISSING_PARAMETER, "device");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    vv->device_path = g_strdup(device);
++    return VIDEODEV_RC_OK;
++}
++
++static int video_v4l2_open(Videodev *vd, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    struct v4l2_capability v4l2_cap = { 0 };
++    struct stat si;
++
++    assert(vv->device_path);
++
++    if (stat(vv->device_path, &si) == -1) {
++
++        vd_error_setg(vd, errp, "cannot identify device %s", vv->device_path);
++        goto error;
++    }
++
++    if (!S_ISCHR(si.st_mode)) {
++
++        vd_error_setg(vd, errp, "'%s' is no device", vv->device_path);
++        goto error;
++    }
++
++    if ((vv->fd = open(vv->device_path, O_RDWR | O_NONBLOCK)) == -1) {
++
++        vd_error_setg(vd, errp, "cannot open device '%s'", vv->device_path);
++        goto error;
++    }
++
++    if (ioctl(vv->fd, VIDIOC_QUERYCAP, &v4l2_cap) == -1) {
++
++        vd_error_setg(vd, errp, "VIDIOC_QUERYCAP: %s", strerror(errno));
++        goto close_and_error;
++    }
++
++    if (!(v4l2_cap.capabilities & V4L2_CAP_VIDEO_CAPTURE) ||
++        !(v4l2_cap.device_caps & V4L2_CAP_VIDEO_CAPTURE)) {
++
++        vd_error_setg(vd, errp, "%s is not a video capture device", vv->device_path);
++        goto close_and_error;
++    }
++
++    vv->nbuffers = V4L2_BUFFER_DFL;
++    return VIDEODEV_RC_OK;
++
++close_and_error:
++    close(vv->fd);
++error:
++    g_free(vv);
++
++    return VIDEODEV_RC_ERROR;
++}
++
++static int video_v4l2_close(Videodev *vd, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++
++    if (close(vv->fd) != 0) {
++
++        vd_error_setg(vd, errp, "cannot close %s", vv->device_path);
++        return VIDEODEV_RC_ERROR;
++    }
++
++    g_free(vv->device_path);
++    g_free(vv);
++
++    return VIDEODEV_RC_OK;
++}
++
++static int video_v4l2_enum_modes(Videodev *vd, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    VideoMode *mode;
++    VideoFramesize *frmsz;
++    VideoFramerate *frmival;
++    struct v4l2_fmtdesc v4l2_fmt;
++    struct v4l2_frmsizeenum v4l2_frmsz;
++    struct v4l2_frmivalenum v4l2_frmival;
++
++    v4l2_fmt.type = V4L2_CAP_VIDEO_CAPTURE;
++
++    for (v4l2_fmt.index = 0; ioctl(vv->fd, VIDIOC_ENUM_FMT, &v4l2_fmt) == 0; v4l2_fmt.index++) {
++
++        if (!qemu_video_pixfmt_supported(v4l2_fmt.pixelformat)) {
++            continue;
++        }
++
++        vd->nmodes++;
++        vd->modes = g_realloc(vd->modes, vd->nmodes * sizeof(VideoMode));
++
++        mode = &vd->modes[vd->nmodes - 1];
++        mode->pixelformat = v4l2_fmt.pixelformat;
++        mode->encode_mjpeg = false;
++        unsigned fps_limit = mode->pixelformat == QEMU_VIDEO_PIX_FMT_MJPEG ? 30 : 15;
++#ifdef OMVM_CAMERA_JPEG
++        if (mode->pixelformat == QEMU_VIDEO_PIX_FMT_NV12) {
++            fps_limit = 30;
++        }
++#endif
++        mode->framesizes = NULL;
++        mode->nframesize = 0;
++
++        v4l2_frmsz.pixel_format = v4l2_fmt.pixelformat;
++
++        for (v4l2_frmsz.index = 0; ioctl(vv->fd, VIDIOC_ENUM_FRAMESIZES, &v4l2_frmsz) == 0; v4l2_frmsz.index++) {
++
++            if (v4l2_frmsz.type != V4L2_FRMSIZE_TYPE_DISCRETE ||
++                v4l2_frmsz.discrete.width != 640 ||
++                (v4l2_frmsz.discrete.height != 480 && v4l2_frmsz.discrete.height != 360)) {
++                continue;
++            }
++
++            mode->nframesize++;
++            mode->framesizes = g_realloc(mode->framesizes, mode->nframesize * sizeof(VideoFramesize));
++
++            frmsz = &mode->framesizes[mode->nframesize - 1];
++            frmsz->width = v4l2_frmsz.discrete.width;
++            frmsz->height = v4l2_frmsz.discrete.height;
++            frmsz->framerates = NULL;
++            frmsz->nframerate = 0;
++
++            v4l2_frmival.pixel_format = mode->pixelformat;
++            v4l2_frmival.width = frmsz->width;
++            v4l2_frmival.height = frmsz->height;
++
++            for (v4l2_frmival.index = 0; ioctl(vv->fd, VIDIOC_ENUM_FRAMEINTERVALS, &v4l2_frmival) == 0; v4l2_frmival.index++) {
++
++                if (v4l2_frmival.type != V4L2_FRMIVAL_TYPE_DISCRETE ||
++                    v4l2_frmival.discrete.denominator > (uint64_t)fps_limit * v4l2_frmival.discrete.numerator) {
++                    continue;
++                }
++                frmsz->nframerate++;
++                frmsz->framerates = g_realloc(frmsz->framerates, frmsz->nframerate * sizeof(VideoFramerate));
++
++                frmival = &frmsz->framerates[frmsz->nframerate - 1];
++                frmival->numerator = v4l2_frmival.discrete.numerator;
++                frmival->denominator = v4l2_frmival.discrete.denominator;
++            }
++
++            if (errno != EINVAL) {
++
++                vd_error_setg(vd, errp, "VIDIOC_ENUM_FRAMEINTERVALS: %s", strerror(errno));
++                return VIDEODEV_RC_ERROR;
++            }
++            if (!frmsz->nframerate) {
++                g_free(frmsz->framerates);
++                mode->nframesize--;
++            }
++        }
++
++        if (errno != EINVAL) {
++
++            vd_error_setg(vd, errp, "VIDIOC_ENUM_FRAMESIZES: %s", strerror(errno));
++            return VIDEODEV_RC_ERROR;
++        }
++        if (!mode->nframesize) {
++            g_free(mode->framesizes);
++            vd->nmodes--;
++        }
++    }
++
++    if (errno != EINVAL) {
++
++        vd_error_setg(vd, errp, "VIDIOC_ENUM_FMT: %s", strerror(errno));
++        return VIDEODEV_RC_ERROR;
++    }
++
++#ifdef OMVM_CAMERA_JPEG
++    bool native_mjpeg = false;
++    for (int i = 0; i < vd->nmodes; i++) {
++        native_mjpeg |= vd->modes[i].pixelformat == QEMU_VIDEO_PIX_FMT_MJPEG;
++    }
++    for (int i = 0; i < vd->nmodes; i++) {
++        mode = &vd->modes[i];
++        if (mode->pixelformat != QEMU_VIDEO_PIX_FMT_NV12) {
++            continue;
++        }
++        if (!native_mjpeg) {
++            VideoMode compressed = *mode;
++            compressed.pixelformat = QEMU_VIDEO_PIX_FMT_MJPEG;
++            compressed.encode_mjpeg = true;
++            compressed.framesizes = g_memdup2(mode->framesizes,
++                                               mode->nframesize * sizeof(VideoFramesize));
++            for (int j = 0; j < compressed.nframesize; j++) {
++                frmsz = &compressed.framesizes[j];
++                frmsz->framerates = g_memdup2(frmsz->framerates,
++                                              frmsz->nframerate * sizeof(VideoFramerate));
++            }
++            vd->modes = g_realloc_n(vd->modes, vd->nmodes + 1, sizeof(VideoMode));
++            mode = &vd->modes[i];
++            vd->modes[vd->nmodes++] = compressed;
++        }
++
++        /* Keep raw modes within the single-transaction USB payload budget. */
++        for (int j = 0; j < mode->nframesize; ) {
++            frmsz = &mode->framesizes[j];
++            int kept = 0;
++            for (int k = 0; k < frmsz->nframerate; k++) {
++                VideoFramerate rate = frmsz->framerates[k];
++                if (rate.denominator <= 15ULL * rate.numerator) {
++                    frmsz->framerates[kept++] = rate;
++                }
++            }
++            frmsz->nframerate = kept;
++            if (kept) {
++                j++;
++            } else {
++                g_free(frmsz->framerates);
++                *frmsz = mode->framesizes[--mode->nframesize];
++            }
++        }
++        if (!mode->nframesize) {
++            g_free(mode->framesizes);
++            *mode = vd->modes[--vd->nmodes];
++            i--;
++        }
++        break;
++    }
++#endif
++    if (!vd->nmodes) {
++        vd_error_setg(vd, errp, "no supported camera modes");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    /* Advertise compressed video first so the guest can select it by default. */
++    for (int i = 1; i < vd->nmodes; i++) {
++        if (vd->modes[i].pixelformat == QEMU_VIDEO_PIX_FMT_MJPEG) {
++            VideoMode compressed = vd->modes[i];
++            memmove(vd->modes + 1, vd->modes, i * sizeof(VideoMode));
++            vd->modes[0] = compressed;
++            break;
++        }
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++static int video_v4l2_enum_controls(Videodev *vd, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    struct v4l2_queryctrl v4l2_ctrl = { 0 };
++    VideoControlType type;
++
++    while (1) {
++
++        v4l2_ctrl.id |= V4L2_CTRL_FLAG_NEXT_CTRL;
++
++        if (ioctl(vv->fd, VIDIOC_QUERYCTRL, &v4l2_ctrl) < 0) {
++
++            if (errno == EINVAL) {
++                break;
++            }
++
++            vd_error_setg(vd, errp, "VIDIOC_QUERYCTRL: %s", strerror(errno));
++
++            if (vd->controls != NULL)
++                g_free(vd->controls);
++
++            return VIDEODEV_RC_ERROR;
++        }
++
++        if (v4l2_ctrl.flags & V4L2_CTRL_FLAG_INACTIVE) {
++            continue;
++        }
++
++        if ((type = video_v4l2_control_to_qemu(v4l2_ctrl.id)) == VideoControlTypeMax) {
++            continue;
++        }
++
++        vd->ncontrols += 1;
++        vd->controls   = g_realloc(vd->controls, vd->ncontrols * sizeof(VideoControl));
++
++        vd->controls[vd->ncontrols - 1] = (VideoControl) {
++
++            .type = type,
++            .def  = v4l2_ctrl.default_value,
++            .min  = v4l2_ctrl.minimum,
++            .max  = v4l2_ctrl.maximum,
++            .step = v4l2_ctrl.step
++        };
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++static int video_v4l2_set_control(Videodev *vd, VideoControl *ctrl, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    struct v4l2_control v4l2_ctrl;
++    uint32_t cid;
++
++    if ((cid = video_qemu_control_to_v4l2(ctrl->type)) == 0) {
++
++        vd_error_setg(vd, errp, "unsupported control type %d", ctrl->type);
++        return VIDEODEV_RC_INVAL;
++    }
++
++    v4l2_ctrl.id    = cid;
++    v4l2_ctrl.value = ctrl->cur;
++
++    if (ioctl(vv->fd, VIDIOC_S_CTRL, &v4l2_ctrl) < 0) {
++
++        vd_error_setg(vd, errp, "VIDIOC_S_CTRL: %s", strerror(errno));
++        return VIDEODEV_RC_ERROR;
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++// @private
++static int video_v4l2_qbuf(Videodev *vd, const int index)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++
++    struct v4l2_buffer buf = {
++
++        .index  = index,
++        .type   = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++        .field  = V4L2_FIELD_ANY,
++        .memory = V4L2_MEMORY_MMAP
++    };
++
++    return ioctl(vv->fd, VIDIOC_QBUF, &buf);
++}
++
++// @private
++static int video_v4l2_dqbuf(Videodev *vd, int *index, uint32_t *bytesused)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    int ioctl_status = 0;
++
++    struct v4l2_buffer buf = {
++
++        .type   = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++        .memory = V4L2_MEMORY_MMAP
++    };
++
++    if ((ioctl_status = ioctl(vv->fd, VIDIOC_DQBUF, &buf)) < 0) {
++        return ioctl_status;
++    }
++
++    *index = buf.index;
++    if (bytesused) {
++        *bytesused = buf.bytesused;
++        trace_usb_video_v4l2_frame(buf.sequence, buf.bytesused,
++                                   (uint64_t)buf.timestamp.tv_sec * 1000000 +
++                                   buf.timestamp.tv_usec);
++    }
++    return ioctl_status;
++}
++
++// @private
++static void video_v4l2_free_buffers(Videodev *vd)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++
++    struct v4l2_requestbuffers v4l2_reqbufs = {
++
++        .count  = 0,
++        .type   = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++        .memory = V4L2_MEMORY_MMAP
++    };
++
++    for (int i = 0; i < vv->nbuffers; i++) {
++
++        int index = 0;
++        video_v4l2_dqbuf(vd, &index, NULL);
++    }
++
++    for (int i = 0; i < vv->nbuffers; i++) {
++
++        V4l2Buffer *current_buf = &vv->buffers[i];
++
++        if (current_buf->addr == NULL) {
++            continue;
++        }
++
++        munmap(current_buf->addr, current_buf->length);
++
++        *current_buf = (V4l2Buffer) {
++
++            .addr   = NULL,
++            .length = 0
++        };
++    }
++
++    ioctl(vv->fd, VIDIOC_REQBUFS, &v4l2_reqbufs);
++}
++
++// @private
++static int video_v4l2_setup_buffers(Videodev *vd, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++
++    struct v4l2_requestbuffers v4l2_reqbufs = {
++
++        .count  = vv->nbuffers,
++        .type   = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++        .memory = V4L2_MEMORY_MMAP
++    };
++
++    if (ioctl(vv->fd, VIDIOC_REQBUFS, &v4l2_reqbufs) < 0) {
++
++        vd_error_setg(vd, errp, "VIDIOC_REQBUFS: %s", strerror(errno));
++        return VIDEODEV_RC_ERROR;
++    }
++
++    vv->nbuffers = v4l2_reqbufs.count;
++    if (vv->nbuffers == 0 || vv->nbuffers > V4L2_BUFFER_MAX) {
++        vd_error_setg(vd, errp, "invalid V4L2 buffer count %u", vv->nbuffers);
++        return VIDEODEV_RC_ERROR;
++    }
++    for (int i = 0; i < vv->nbuffers; i++) {
++
++        struct v4l2_buffer v4l2_buf = {
++
++            .index  = i,
++            .type   = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++            .memory = V4L2_MEMORY_MMAP,
++            .length = 0
++        };
++
++        if (ioctl(vv->fd, VIDIOC_QUERYBUF, &v4l2_buf) < 0) {
++
++            vd_error_setg(vd, errp, "VIDIOC_QUERYBUF: %s", strerror(errno));
++            goto video_v4l2_setup_buffers_error;
++        }
++
++        if (v4l2_buf.type != V4L2_BUF_TYPE_VIDEO_CAPTURE) {
++            continue;
++        }
++
++        void *addr = mmap(NULL, v4l2_buf.length, PROT_READ | PROT_WRITE,
++                          MAP_SHARED, vv->fd, v4l2_buf.m.offset);
++
++        if (addr == MAP_FAILED) {
++
++            vd_error_setg(vd, errp, "mmap: %s", strerror(errno));
++            goto video_v4l2_setup_buffers_error;
++        }
++
++        if (video_v4l2_qbuf(vd, i) < 0) {
++
++            vd_error_setg(vd, errp, "VIDIOC_QBUF: %s", strerror(errno));
++            goto video_v4l2_setup_buffers_error;
++        }
++
++        vv->buffers[i].addr   = addr;
++        vv->buffers[i].length = v4l2_buf.length;
++    }
++
++    return VIDEODEV_RC_OK;
++
++video_v4l2_setup_buffers_error:
++    video_v4l2_free_buffers(vd);
++    return VIDEODEV_RC_ERROR;
++}
++
++// @private
++static int video_v4l2_set_streaming_param(Videodev *vd, Error **errp)
++{
++    struct v4l2_streamparm   stream_param = { 0 };
++    struct v4l2_captureparm* capture_param;
++    V4l2Videodev*            vv = V4L2_VIDEODEV(vd);
++
++    stream_param.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++
++    capture_param = &stream_param.parm.capture;
++    capture_param->timeperframe.numerator   = vd->selected.frmrt.numerator;
++    capture_param->timeperframe.denominator = vd->selected.frmrt.denominator;
++
++    if (ioctl(vv->fd, VIDIOC_S_PARM, &stream_param) < 0) {
++
++        vd_error_setg(vd, errp, "VIDIOC_S_PARM: %s", strerror(errno));
++        return VIDEODEV_RC_ERROR;
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++#ifdef OMVM_CAMERA_JPEG
++static void video_v4l2_clear_encoder(V4l2Videodev *vv)
++{
++    if (vv->jpeg_encoder) {
++        tj3Destroy(vv->jpeg_encoder);
++        vv->jpeg_encoder = NULL;
++    }
++    if (vv->color_converter) {
++        sws_freeContext(vv->color_converter);
++        vv->color_converter = NULL;
++    }
++    g_clear_pointer(&vv->rgb, g_free);
++}
++
++static int video_v4l2_setup_encoder(Videodev *vd, const struct v4l2_pix_format *pix,
++                                   Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    int matrix = pix->ycbcr_enc == V4L2_YCBCR_ENC_709 ||
++                 (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT &&
++                  pix->colorspace == V4L2_COLORSPACE_REC709) ? SWS_CS_ITU709 : SWS_CS_ITU601;
++    const int *coeffs = sws_getCoefficients(matrix);
++
++    vv->source_stride = pix->bytesperline;
++    if (pix->pixelformat != V4L2_PIX_FMT_NV12 || vv->source_stride < pix->width ||
++        pix->width != vd->selected.frmsz->width || pix->height != vd->selected.frmsz->height) {
++        vd_error_setg(vd, errp, "camera did not provide the requested NV12 format");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    vv->color_converter = sws_getContext(pix->width, pix->height, AV_PIX_FMT_NV12,
++                                        pix->width, pix->height, AV_PIX_FMT_RGB24,
++                                        SWS_FAST_BILINEAR, NULL, NULL, NULL);
++    vv->jpeg_encoder = tj3Init(TJINIT_COMPRESS);
++    if (!vv->color_converter || !vv->jpeg_encoder ||
++        sws_setColorspaceDetails(vv->color_converter, coeffs,
++                                pix->quantization == V4L2_QUANTIZATION_FULL_RANGE,
++                                coeffs, 1, 0, 1 << 16, 1 << 16) < 0 ||
++        tj3Set(vv->jpeg_encoder, TJPARAM_QUALITY, 78) < 0 ||
++        tj3Set(vv->jpeg_encoder, TJPARAM_SUBSAMP, TJSAMP_420) < 0) {
++        video_v4l2_clear_encoder(vv);
++        vd_error_setg(vd, errp, "could not initialize camera JPEG encoder");
++        return VIDEODEV_RC_ERROR;
++    }
++    /* libswscale can write up to 16 bytes beyond the end of an image plane. */
++    vv->rgb = g_malloc0((size_t)pix->width * pix->height * 3 + 64);
++    return VIDEODEV_RC_OK;
++}
++
++static bool video_v4l2_encode_frame(Videodev *vd, VideoFrame *frame,
++                                   V4l2VideoFrameMetaData *meta)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    int width = vd->selected.frmsz->width;
++    int height = vd->selected.frmsz->height;
++    size_t y_size = (size_t)vv->source_stride * height;
++    size_t jpeg_size = 0;
++    if (frame->bytes_left < y_size + y_size / 2) {
++        return false;
++    }
++    const uint8_t *input[4] = { frame->data, frame->data + y_size };
++    int in_stride[4] = { vv->source_stride, vv->source_stride };
++    uint8_t *output[4] = { vv->rgb };
++    int out_stride[4] = { width * 3 };
++
++    if (sws_scale(vv->color_converter, input, in_stride, 0, height,
++                  output, out_stride) != height ||
++        tj3Compress8(vv->jpeg_encoder, vv->rgb, width, out_stride[0], height,
++                     TJPF_RGB, &meta->jpeg, &jpeg_size) < 0) {
++        tj3Free(meta->jpeg);
++        return false;
++    }
++    frame->data = meta->jpeg;
++    frame->bytes_left = jpeg_size;
++    return true;
++}
++#endif
++
++// @private
++static int video_v4l2_set_format(Videodev *vd, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++
++    struct v4l2_format fmt = {
++
++        .type                = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++        .fmt.pix.width       = vd->selected.frmsz->width,
++        .fmt.pix.height      = vd->selected.frmsz->height,
++        .fmt.pix.pixelformat = vd->selected.mode->encode_mjpeg ?
++                               V4L2_PIX_FMT_NV12 : vd->selected.mode->pixelformat,
++        .fmt.pix.field       = V4L2_FIELD_NONE
++    };
++
++    if (ioctl(vv->fd, VIDIOC_S_FMT, &fmt) < 0) {
++
++        vd_error_setg(vd, errp, "VIDIOC_S_FMT: %s", strerror(errno));
++        return VIDEODEV_RC_ERROR;
++    }
++
++    if (ioctl(vv->fd, VIDIOC_G_FMT, &fmt) < 0) {
++
++        vd_error_setg(vd, errp, "VIDIOC_G_FMT: %s", strerror(errno));
++        return VIDEODEV_RC_ERROR;
++    }
++
++#ifdef OMVM_CAMERA_JPEG
++    if (vd->selected.mode->encode_mjpeg) {
++        return video_v4l2_setup_encoder(vd, &fmt.fmt.pix, errp);
++    }
++#endif
++    return VIDEODEV_RC_OK;
++}
++
++static int video_v4l2_stream_on(Videodev *vd, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++
++    if (video_v4l2_set_format(vd, errp) != VIDEODEV_RC_OK) {
++        goto fail;
++    }
++
++    if (video_v4l2_set_streaming_param(vd, errp) != VIDEODEV_RC_OK) {
++        goto fail;
++    }
++
++    if (video_v4l2_setup_buffers(vd, errp) != VIDEODEV_RC_OK) {
++        goto fail;
++    }
++
++    if (ioctl(vv->fd, VIDIOC_STREAMON, &type) < 0) {
++
++        video_v4l2_free_buffers(vd);
++        vd_error_setg(vd, errp, "VIDIOC_STREAMON: %s", strerror(errno));
++        goto fail;
++    }
++
++    return VIDEODEV_RC_OK;
++
++fail:
++#ifdef OMVM_CAMERA_JPEG
++    video_v4l2_clear_encoder(vv);
++#endif
++    return VIDEODEV_RC_ERROR;
++}
++
++static int video_v4l2_stream_off(Videodev *vd, Error **errp)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++
++    if (ioctl(vv->fd, VIDIOC_STREAMOFF, &type) < 0) {
++
++        vd_error_setg(vd, errp, "VIDIOC_STREAMOFF: %s", strerror(errno));
++        return VIDEODEV_RC_ERROR;
++    }
++
++    video_v4l2_free_buffers(vd);
++#ifdef OMVM_CAMERA_JPEG
++    video_v4l2_clear_encoder(vv);
++#endif
++    return VIDEODEV_RC_OK;
++}
++#include "qemu/log.h"
++#include "qemu/atomic.h"
++#include <sys/syscall.h>
++static void video_v4l2_claim_frame(void *opaque)
++{
++    Videodev *vd = (Videodev*) opaque;
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++
++    int index;
++    uint32_t bytesused;
++    VideoFrame *new_frame;
++    V4l2VideoFrameMetaData *meta;
++
++    if (video_v4l2_dqbuf(vd, &index, &bytesused) < 0) {
++        return;
++    }
++
++    if (index >= vv->nbuffers) {
++        return;
++    }
++    if (!bytesused || bytesused > vv->buffers[index].length) {
++        video_v4l2_qbuf(vd, index);
++        return;
++    }
++
++    new_frame = g_malloc(sizeof(VideoFrame) + sizeof(*meta));
++    new_frame->data       = vv->buffers[index].addr;
++    new_frame->bytes_left = bytesused;
++
++    meta = (V4l2VideoFrameMetaData*) new_frame->meta;
++    meta->index = index;
++#ifdef OMVM_CAMERA_JPEG
++    meta->jpeg = NULL;
++    if (vd->selected.mode->encode_mjpeg &&
++        !video_v4l2_encode_frame(vd, new_frame, meta)) {
++        video_v4l2_qbuf(vd, index);
++        g_free(new_frame);
++        return;
++    }
++#endif
++
++    qemu_mutex_lock(&vd->frames.lock);
++    QSIMPLEQ_INSERT_TAIL(&vd->frames.queue, new_frame, next);
++    qatomic_inc(&vd->frames.total);
++    qemu_mutex_unlock(&vd->frames.lock);
++
++}
++
++static int video_v4l2_release_frame(Videodev *vd, Error **errp)
++{
++    V4l2VideoFrameMetaData *meta = (V4l2VideoFrameMetaData*) vd->current_frame->meta;
++
++    if (video_v4l2_qbuf(vd, meta->index) < 0) {
++
++        vd_error_setg(vd, errp, "VIDIOC_QBUF: %s", strerror(errno));
++        return VIDEODEV_RC_ERROR;
++    }
++
++#ifdef OMVM_CAMERA_JPEG
++    tj3Free(meta->jpeg);
++#endif
++    g_free(vd->current_frame);
++    vd->current_frame = NULL;
++
++
++    return VIDEODEV_RC_OK;
++}
++
++static void video_v4l2_install_producer(Videodev *vd)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    qemu_set_fd_handler(vv->fd, video_v4l2_claim_frame, NULL, vd);
++}
++
++static void video_v4l2_uninstall_producer(Videodev *vd)
++{
++    V4l2Videodev *vv = V4L2_VIDEODEV(vd);
++    qemu_set_fd_handler(vv->fd, NULL, NULL, NULL);
++}
++
++static void video_v4l2_class_init(ObjectClass *oc, const void *data)
++{
++    VideodevClass *vc = VIDEODEV_CLASS(oc);
++
++    vc->parse              = video_v4l2_parse;
++    vc->open               = video_v4l2_open;
++    vc->close              = video_v4l2_close;
++    vc->enum_modes         = video_v4l2_enum_modes;
++    vc->enum_controls      = video_v4l2_enum_controls;
++    vc->set_control        = video_v4l2_set_control;
++    vc->stream_on          = video_v4l2_stream_on;
++    vc->stream_off         = video_v4l2_stream_off;
++    vc->install_producer   = video_v4l2_install_producer;
++    vc->uninstall_producer = video_v4l2_uninstall_producer;
++    vc->release_frame      = video_v4l2_release_frame;
++}
++
++static const TypeInfo video_v4l2_type_info = {
++    .name = TYPE_VIDEODEV_V4L2,
++    .parent = TYPE_VIDEODEV,
++    .instance_size = sizeof(V4l2Videodev),
++    .class_init = video_v4l2_class_init,
++};
++
++static void register_types(void) {
++
++    type_register_static(&video_v4l2_type_info);
++}
++
++type_init(register_types);
+diff --git a/video/video.c b/video/video.c
+new file mode 100644
+index 0000000000..210145369f
+--- /dev/null
++++ b/video/video.c
+@@ -0,0 +1,451 @@
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/qmp/qerror.h"
++#include "qemu/help_option.h"
++#include "qemu/option.h"
++#include "qemu/qemu-print.h"
++#include "video/video.h"
++#include "qemu/atomic.h"
++
++static QLIST_HEAD(, Videodev) videodevs;
++
++typedef struct VideodevClassFE {
++    void (*fn)(const char *name, void *opaque);
++    void *opaque;
++} VideodevClassFE;
++
++static void videodev_class_foreach(ObjectClass *klass, void *opaque)
++{
++    VideodevClassFE *fe = opaque;
++
++    assert(g_str_has_prefix(object_class_get_name(klass), "videodev-"));
++    fe->fn(object_class_get_name(klass) + sizeof(TYPE_VIDEODEV), fe->opaque);
++}
++
++static void videodev_name_foreach(void (*fn)(const char *name, void *opaque), void *opaque)
++{
++    VideodevClassFE fe = { .fn = fn, .opaque = opaque };
++    object_class_foreach(videodev_class_foreach, TYPE_VIDEODEV, false, &fe);
++}
++
++static void help_string_append(const char *name, void *opaque)
++{
++    GString *str = opaque;
++    g_string_append_printf(str, "\n%s", name);
++}
++
++static const VideodevClass *videodev_get_class(const char *backend, Error **errp)
++{
++    ObjectClass *oc;
++    const VideodevClass *vc;
++    char *typename = g_strdup_printf("videodev-%s", backend);
++
++    oc = module_object_class_by_name(typename);
++    g_free(typename);
++
++    if (!object_class_dynamic_cast(oc, TYPE_VIDEODEV)) {
++
++        error_setg(errp, "'%s' is not a valid videodev backend name", backend);
++        return NULL;
++    }
++
++    if (object_class_is_abstract(oc)) {
++
++        error_setg(errp, QERR_INVALID_PARAMETER_VALUE, "backend", "a non-abstract device type");
++        return NULL;
++    }
++
++    vc = VIDEODEV_CLASS(oc);
++    return vc;
++}
++
++// @private
++static inline bool videodev_frame_ready(Videodev *vd)
++{
++    return vd->current_frame != NULL;
++}
++
++// @private
++static int videodev_release_frame(Videodev *vd, Error **errp)
++{
++    VideodevClass *vc = VIDEODEV_GET_CLASS(vd);
++    int rc;
++
++    if (vc->release_frame == NULL) {
++
++        vd_error_setg(vd, errp, "missing 'release_frame' method!");
++        return VIDEODEV_RC_NOTSUP;
++    }
++
++    if ((rc = vc->release_frame(vd, errp)) != VIDEODEV_RC_OK) {
++        return rc;
++    }
++
++    /*
++     * breaking this assertion means the backend
++     * messed up. It did NOT release the current frame
++     * properly despite returning VIDEODEV_RC_OK.
++     *
++     * The solution here is to fix the implementation
++     * of release_frame
++     * */
++    assert(videodev_frame_ready(vd) == false);
++    return VIDEODEV_RC_OK;
++}
++
++// @private
++static void videodev_flush_frame_queue(Videodev *vd)
++{
++    qemu_mutex_lock(&vd->frames.lock);
++
++    while (QSIMPLEQ_EMPTY(&vd->frames.queue) == false) {
++
++        vd->current_frame = QSIMPLEQ_FIRST(&vd->frames.queue);
++        QSIMPLEQ_REMOVE_HEAD(&vd->frames.queue, next);
++
++        videodev_release_frame(vd, NULL);
++        qatomic_dec(&vd->frames.total);
++    }
++
++    qemu_mutex_unlock(&vd->frames.lock);
++}
++
++char *qemu_videodev_get_id(Videodev *vd)
++{
++    return vd->id;
++}
++
++Videodev *qemu_videodev_by_id(char *id, Error **errp)
++{
++    Videodev *vd;
++
++    QLIST_FOREACH(vd, &videodevs, list) {
++        if (strcmp(id, vd->id) == 0) {
++            return vd;
++        }
++    }
++
++    error_setg(errp, "videodev '%s' not found", id);
++    return NULL;
++}
++
++void qemu_videodev_register(Videodev *vd, Error **errp)
++{
++    if (vd->registered == true) {
++
++        error_setg(errp, "Videodev already registered");
++        return;
++    }
++
++    vd->registered = true;
++}
++
++Videodev *qemu_videodev_new_from_opts(QemuOpts *opts, Error **errp)
++{
++    Object *obj;
++    Videodev *vd;
++    const VideodevClass *vc;
++    const char *name = qemu_opt_get(opts, "backend");
++    const char *id = qemu_opts_id(opts);
++    Error *local_err = NULL;
++
++    if (name && is_help_option(name)) {
++
++        GString *str = g_string_new("");
++        videodev_name_foreach(help_string_append, str);
++
++        qemu_printf("Available videodev backend types: %s\n", str->str);
++        g_string_free(str, true);
++        return NULL;
++    }
++
++    if (id == NULL) {
++
++        error_setg(errp, QERR_MISSING_PARAMETER, "id");
++        return NULL;
++    }
++
++    if (name == NULL) {
++
++        error_setg(errp, "\"%s\" missing backend", qemu_opts_id(opts));
++        return NULL;
++    }
++
++    if ((vc = videodev_get_class(name, &local_err)) == NULL) {
++        goto error;
++    }
++
++    if (vc->parse == NULL || vc->enum_modes == NULL) {
++        goto error;
++    }
++
++    obj = object_new(object_class_get_name(OBJECT_CLASS(vc)));
++    vd  = VIDEODEV(obj);
++
++    vd->id = g_strdup(id);
++
++    if (vc->parse(vd, opts, &local_err) != VIDEODEV_RC_OK) {
++        goto error;
++    }
++
++    if (vc->open) {
++
++        if (vc->open(vd, &local_err) != VIDEODEV_RC_OK) {
++            goto error;
++        }
++    }
++
++    if (vc->enum_modes(vd, &local_err) != VIDEODEV_RC_OK) {
++        goto error;
++    }
++
++    if (vc->enum_controls) {
++
++        if (vc->enum_controls(vd, &local_err) != VIDEODEV_RC_OK) {
++            goto error;
++        }
++    }
++
++    QLIST_INSERT_HEAD(&videodevs, vd, list);
++    return vd;
++
++error:
++    error_propagate(errp, local_err);
++    return NULL;
++}
++
++int qemu_videodev_delete(Videodev *vd, Error **errp)
++{
++    VideodevClass *vc = VIDEODEV_GET_CLASS(vd);
++
++    if (vd->is_streaming == true) {
++        qemu_videodev_stream_off(vd, NULL);
++    }
++
++    if (vc->close) {
++
++        if (vc->close(vd, errp) != VIDEODEV_RC_OK) {
++            return VIDEODEV_RC_ERROR;
++        }
++    }
++
++    g_free(vd->id);
++    QLIST_REMOVE(vd, list);
++
++    // todo: object_new (manual free or not?)
++
++    return VIDEODEV_RC_OK;
++}
++
++int qemu_videodev_set_control(Videodev *vd, VideoControl *ctrl, Error **errp)
++{
++    VideodevClass *vc = VIDEODEV_GET_CLASS(vd);
++
++    if (vc->set_control == NULL) {
++
++        vd_error_setg(vd, errp, "missing 'set_control' method!");
++        return VIDEODEV_RC_NOTSUP;
++    }
++
++    return vc->set_control(vd, ctrl, errp);
++}
++
++bool qemu_videodev_check_options(Videodev *vd, VideoStreamOptions *opts)
++{
++    if (opts->format_index >= vd->nmodes)
++        return false;
++
++    if (opts->frame_index >= vd->modes[opts->format_index].nframesize)
++        return false;
++
++    return true;
++}
++
++// @private
++static int qemu_videodev_select_options(Videodev *vd, VideoStreamOptions *opts)
++{
++    if (qemu_videodev_check_options(vd, opts) == false) {
++        return VIDEODEV_RC_ERROR;
++    }
++
++    vd->selected.mode  = &vd->modes[opts->format_index];
++    vd->selected.frmsz = &vd->modes[opts->format_index].framesizes[opts->frame_index];
++
++    vd->selected.frmrt.numerator   = 30; // prime number (2 * 3 * 5)
++    vd->selected.frmrt.denominator = 30 * 10000000 / opts->frame_interval;
++
++    return VIDEODEV_RC_OK;
++}
++
++int qemu_videodev_stream_on(Videodev *vd, VideoStreamOptions *opts, Error **errp)
++{
++    VideodevClass *vc = VIDEODEV_GET_CLASS(vd);
++    int rc;
++
++    if (vd->is_streaming == true) {
++
++        vd_error_setg(vd, errp, "could not enable streaming. Already streaming!");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    if (qemu_videodev_select_options(vd, opts) != VIDEODEV_RC_OK) {
++
++        vd_error_setg(vd, errp, "failed to select options - Invalid mode/framesize");
++        return VIDEODEV_RC_INVAL;
++    }
++
++    if (vc->stream_on == NULL) {
++
++        vd_error_setg(vd, errp, "missing 'stream_on' method!");
++        return VIDEODEV_RC_NOTSUP;
++    }
++
++    if (vc->install_producer == NULL) {
++
++        vd_error_setg(vd, errp, "missing 'install_producer' method!");
++        return VIDEODEV_RC_NOTSUP;
++    }
++
++    /*
++     * 1. install the producer thread
++     * 2. turn on the video stream
++     * */
++
++    vc->install_producer(vd);
++
++    if ((rc = vc->stream_on(vd, errp)) != VIDEODEV_RC_OK) {
++        return rc;
++    }
++
++    vd->is_streaming = true;
++    return VIDEODEV_RC_OK;
++}
++
++
++
++int qemu_videodev_stream_off(Videodev *vd, Error **errp)
++{
++    VideodevClass *vc = VIDEODEV_GET_CLASS(vd);
++    int rc;
++
++    if (vd->is_streaming == false) {
++
++        vd_error_setg(vd, errp, "could not disable streaming. Already disabled!");
++        return VIDEODEV_RC_ERROR;
++    }
++
++    if (vc->stream_off == NULL) {
++
++        vd_error_setg(vd, errp, "missing 'stream_off' method!");
++        return VIDEODEV_RC_NOTSUP;
++    }
++
++    if (vc->uninstall_producer == NULL) {
++
++        vd_error_setg(vd, errp, "missing 'uninstall_producer' method!");
++        return VIDEODEV_RC_NOTSUP;
++    }
++
++    /*
++     * The order is important:
++     *
++     * 1. cut-off potential write access to the VideoFrameQueue
++     *    by uninstalling the producer thread
++     * 2. release the current frame, in case we @stream_off in
++     *    the middle of a frame transfer
++     * 3. flush the entire VideoFrameQueue and hand back frames
++     *    to the backend
++     * 4. finally call the backend specific @stream_off to
++     *    tear down the actual video stream
++     * */
++
++    vc->uninstall_producer(vd);
++
++    if (videodev_frame_ready(vd) == true)
++        videodev_release_frame(vd, NULL);
++
++    videodev_flush_frame_queue(vd);
++
++    if ((rc = vc->stream_off(vd, errp)) != VIDEODEV_RC_OK)
++        return rc;
++
++    vd->is_streaming = false;
++    return VIDEODEV_RC_OK;
++}
++#include "qemu/log.h"
++int qemu_videodev_read_frame(Videodev *vd, const size_t upto, VideoFrameChunk *chunk, Error **errp)
++{
++
++    if (videodev_frame_ready(vd) == false) {
++
++        qemu_mutex_lock(&vd->frames.lock);
++
++        if (QSIMPLEQ_EMPTY(&vd->frames.queue)) {
++
++            qemu_mutex_unlock(&vd->frames.lock);
++            return VIDEODEV_RC_UNDERRUN;
++        }
++
++        vd->current_frame = QSIMPLEQ_FIRST(&vd->frames.queue);
++        QSIMPLEQ_REMOVE_HEAD(&vd->frames.queue, next);
++        qatomic_dec(&vd->frames.total);
++
++        qemu_mutex_unlock(&vd->frames.lock);
++
++    }
++
++
++    chunk->size = MIN(vd->current_frame->bytes_left, upto);
++    chunk->data = vd->current_frame->data;
++
++    vd->current_frame->data        = vd->current_frame->data + chunk->size;
++    vd->current_frame->bytes_left -= chunk->size;
++
++    return VIDEODEV_RC_OK;
++}
++
++int qemu_videodev_read_frame_done(Videodev *vd, Error **errp)
++{
++    int rc;
++
++    if (vd->current_frame->bytes_left == 0) {
++
++        if ((rc = videodev_release_frame(vd, errp)) != VIDEODEV_RC_OK) {
++            return rc;
++        }
++    }
++
++    return VIDEODEV_RC_OK;
++}
++
++size_t qemu_videodev_current_frame_length(Videodev *vd) {
++
++    return vd->current_frame->bytes_left;
++}
++
++static void video_instance_init(Object *obj) {
++
++    Videodev *vd = VIDEODEV(obj);
++
++    QSIMPLEQ_INIT(&vd->frames.queue);
++    qemu_mutex_init(&vd->frames.lock);
++
++    vd->registered   = false;
++    vd->is_streaming = false;
++}
++
++static const TypeInfo video_type_info = {
++    .name = TYPE_VIDEODEV,
++    .parent = TYPE_OBJECT,
++    .instance_init = video_instance_init,
++    .instance_size = sizeof(Videodev),
++    .abstract = true,
++    .class_size = sizeof(VideodevClass),
++};
++
++static void register_types(void) {
++
++    type_register_static(&video_type_info);
++}
++
++type_init(register_types);
+diff --git a/video/video.h b/video/video.h
+new file mode 100644
+index 0000000000..26deaeb49d
+--- /dev/null
++++ b/video/video.h
+@@ -0,0 +1,305 @@
++#ifndef QEMU_VIDEO_H
++#define QEMU_VIDEO_H
++
++#include "qemu/osdep.h"
++#include "hw/core/qdev-properties-system.h"
++#include "qom/object.h"
++#include "qemu/queue.h"
++
++#define vd_error_setg(vd, errp, fmt, ...) \
++    error_setg(errp, "%s: %s: " fmt, TYPE_VIDEODEV, qemu_videodev_get_id(vd), ## __VA_ARGS__)
++
++#define fourcc_code(a, b, c, d) \
++                          ((uint32_t)(a) | ((uint32_t)(b) << 8) | \
++                          ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
++
++/*
++ * custom return codes emitted by Videodev
++ * */
++#define VIDEODEV_RC_OK        0 // everything ok
++#define VIDEODEV_RC_ERROR    -1 // generic error code
++#define VIDEODEV_RC_UNDERRUN -2 // streaming underrun
++#define VIDEODEV_RC_NOTSUP   -3 // operation not supported
++#define VIDEODEV_RC_INVAL    -4 // invalid argument
++
++#define QEMU_VIDEO_PIX_FMT_YUYV   fourcc_code('Y', 'U', 'Y', 'V')
++#define QEMU_VIDEO_PIX_FMT_NV12   fourcc_code('N', 'V', '1', '2')
++#define QEMU_VIDEO_PIX_FMT_MJPEG  fourcc_code('M', 'J', 'P', 'G')
++#define QEMU_VIDEO_PIX_FMT_RGB565 fourcc_code('R', 'G', 'B', 'P')
++
++typedef enum VideoControlType {
++    VideoControlTypeBrightness,
++    VideoControlTypeContrast,
++    VideoControlTypeGain,
++    VideoControlTypeGamma,
++    VideoControlTypeHue,
++    VideoControlTypeHueAuto,
++    VideoControlTypeSaturation,
++    VideoControlTypeSharpness,
++    VideoControlTypeWhiteBalanceTemperature,
++    VideoControlTypeMax
++} VideoControlType;
++
++static inline bool qemu_video_pixfmt_supported(uint32_t pixfmt)
++{
++    switch (pixfmt) {
++    case QEMU_VIDEO_PIX_FMT_YUYV:
++    case QEMU_VIDEO_PIX_FMT_NV12:
++    case QEMU_VIDEO_PIX_FMT_MJPEG:
++        return true;
++    }
++
++    return false;
++}
++
++typedef struct VideoControl {
++    VideoControlType type;
++    int32_t cur;
++    int32_t def;
++    int32_t min;
++    int32_t max;
++    int32_t step;
++} VideoControl;
++
++typedef struct VideoFramerate {
++    uint32_t numerator;
++    uint32_t denominator;
++} VideoFramerate;
++
++typedef struct VideoFramesize {
++    uint32_t width;
++    uint32_t height;
++    int nframerate;
++    VideoFramerate *framerates;
++} VideoFramesize;
++
++typedef struct VideoModes {
++    uint32_t pixelformat;
++    bool encode_mjpeg;
++    int nframesize;
++    VideoFramesize *framesizes;
++} VideoMode;
++
++typedef struct VideoStreamOptions {
++    uint8_t format_index;
++    uint8_t frame_index;
++    uint32_t frame_interval;
++} VideoStreamOptions;
++
++typedef struct VideoFrame {
++    uint8_t *data;
++    size_t bytes_left;
++    QSIMPLEQ_ENTRY(VideoFrame) next;
++    uint8_t meta[]; // flexible array
++} VideoFrame;
++
++typedef struct VideoFrameChunk {
++    void *data;
++    size_t size;
++} VideoFrameChunk;
++
++#define TYPE_VIDEODEV "videodev"
++OBJECT_DECLARE_TYPE(Videodev, VideodevClass, VIDEODEV)
++
++struct Videodev {
++    Object parent_obj;
++
++    char *id;
++    bool registered;
++    bool is_streaming;
++
++    int nmodes;
++    VideoMode *modes;
++
++    int ncontrols;
++    VideoControl *controls;
++
++    struct SelectedStreamOptions {
++        VideoMode *mode;
++        VideoFramesize *frmsz;
++        VideoFramerate frmrt;
++    } selected;
++
++    struct VideoFrameQueue {
++        QemuMutex lock;
++        int total;
++        QSIMPLEQ_HEAD(, VideoFrame) queue;
++    } frames;
++
++    struct VideoFrame *current_frame;
++    QLIST_ENTRY(Videodev) list;
++};
++
++struct VideodevClass {
++    ObjectClass parent_class;
++
++    /*
++     * Parse command line options and populate QAPI @backend
++     *
++     * on success:
++     *   returns VIDEODEV_RC_OK
++     * on failure:
++     *   returns no VIDEODEV_RC_OK
++     *   sets @errp accordingly
++     * */
++    int (*parse)(Videodev *vd, QemuOpts *opts, Error **errp);
++
++    /*
++     * [optional]
++     * Called after construction, open/starts the backend
++     *
++     * on success:
++     *   returns VIDEODEV_RC_OK
++     * on failure:
++     *   returns no VIDEODEV_RC_OK
++     *   sets @errp accordingly
++     * */
++    int (*open)(Videodev *vd, Error **errp);
++
++    /*
++     * [optional]
++     * Called upon deconstruction, closes the backend and frees resources
++     *
++     * on success:
++     *   returns VIDEODEV_RC_OK
++     * on failure:
++     *   returns no VIDEODEV_RC_OK
++     *   sets @errp accordingly
++     * */
++    int (*close)(Videodev *vd, Error **errp);
++
++    /*
++     * Enumerate all supported modes
++     *
++     * The backend-specific implementation has to allocate
++     * and populate Videodev.modes
++     *
++     * on success:
++     *   creates and populates Videodev.modes
++     *   returns VIDEODEV_RC_OK
++     * on failure:
++     *   returns no VIDEODEV_RC_OK
++     *   sets @errp accordingly
++     * */
++    int (*enum_modes)(Videodev *vd, Error **errp);
++
++    /*
++     * [optional]
++     * Enumerate camera controls
++     *
++     * Allocates and populates Videodev.controls
++     *
++     * on success:
++     *   creates and populates Videodev.controls
++     *   returns VIDEODEV_RC_OK
++     * on failure:
++     *   returns no VIDEODEV_RC_OK
++     *   sets @errp accordingly
++     * */
++    int (*enum_controls)(Videodev *vd, Error **errp);
++
++    /*
++     * [optional]
++     * Set camera control settings
++     *
++     * on success:
++     *   returns VIDEODEV_RC_OK
++     * on failure:
++     *   returns no VIDEODEV_RC_OK
++     *   sets @errp accordingly
++     * */
++    int (*set_control)(Videodev *vd, VideoControl *ctrl, Error **errp);
++
++    /*
++     * Start video capture stream
++     *
++     * This function enables the video streaming by following
++     * a backend-specific procedure.
++     *
++     * on success:
++     *   enables video streaming so that frames can be acquired
++     *   returns VIDEODEV_RC_OK
++     * on failure:
++     *   returns no VIDEODEV_RC_OK
++     *   sets @errp accordingly
++     * */
++    int (*stream_on)(Videodev *vd, Error **errp);
++
++    /*
++     * Stop video capture stream
++     *
++     * Tbis function disables the video streaming. It is
++     * the counterpart to stream_on.
++     *
++     * on success:
++     *   disables video streaming, reverses stream_on
++     *   returns VIDEODEV_RC_OK
++     * on failure:
++     *   returns no VIDEODEV_RC_OK
++     *   sets @errp accordingly
++     * */
++    int (*stream_off)(Videodev *vd, Error **errp);
++
++    /*
++     * Install the producer thread
++     *
++     * This function installs the producer thread, which
++     * asynchronously claims a frame from the backend and enqueues
++     * it into Videodev.frames.queue. Access to the queue must be
++     * synchronized using Videodev.frames.lock
++     *
++     * Important: only the producer thread is allowed to write
++     * to Videodev.frames.queue
++     *
++     * Called right before @stream_on
++     * */
++    void (*install_producer)(Videodev *vd);
++
++    /*
++     * Uninstall the producer thread
++     *
++     * This function uninstalls the producer thread.
++     *
++     * Called right before @stream_off
++     * */
++    void (*uninstall_producer)(Videodev *vd);
++
++    /*
++     * Release a previously acquired frame.
++     *
++     * An implementation of release_frame must cleanup the previously
++     * acquired frame.
++     *
++     * on success:
++     *   set Videodev.current_frame to NULL
++     *   returns VIDEODEV_RC_OK
++     * on failure:
++     *   must not modify Videodev.current_frame
++     *   returns no VIDEODEV_RC_OK
++     *   sets @errp accordingly
++     * */
++    int (*release_frame)(Videodev *vd, Error **errp);
++};
++
++/* ====== */
++
++Videodev *qemu_videodev_new_from_opts(QemuOpts *opts, Error **errp);
++int qemu_videodev_delete(Videodev *vd, Error **errp);
++int qemu_videodev_set_control(Videodev *vd, VideoControl *ctrl, Error **errp);
++bool qemu_videodev_check_options(Videodev *vd, VideoStreamOptions *opts);
++int qemu_videodev_stream_on(Videodev *vd, VideoStreamOptions *opts, Error **errp);
++int qemu_videodev_stream_off(Videodev *vd, Error **errp);
++int qemu_videodev_read_frame(Videodev *vd, const size_t upto, VideoFrameChunk *chunk, Error **errp);
++int qemu_videodev_read_frame_done(Videodev *vd, Error **errp);
++size_t qemu_videodev_current_frame_length(Videodev *vd);
++
++/* ====== */
++
++char *qemu_videodev_get_id(Videodev *vd);
++Videodev *qemu_videodev_by_id(char *id, Error **errp);
++void qemu_videodev_register(Videodev *vd, Error **errp);
++
++#define DEFINE_VIDEO_PROPERTIES(_s, _f)         \
++    DEFINE_PROP_VIDEODEV("videodev", _s, _f)
++
++#endif /* QEMU_VIDEO_H */
