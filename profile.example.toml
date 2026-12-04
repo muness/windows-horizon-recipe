@@ -9,6 +9,8 @@ drivers_iso = "~/Downloads/virtio-win.iso"
 # Empty uses PipeWire defaults. Set these to node.name from wpctl inspect.
 input = ""
 output = ""
+# Optional per-VM PipeWire client.conf. See media/README.md for direct RTKit setup.
+pipewire_client_config = ""
 # Set to a V4L2 capture device only with the usb-video capable QEMU build.
 camera = ""
 

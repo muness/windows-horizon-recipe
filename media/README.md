@@ -19,6 +19,21 @@ Watch `pw-top` during audible clicks. Compare the **change** in ERR on QEMU's pl
 3. If the host lacks this provider and uses the default PipeWire RT module, install the distribution's **rtkit** package during setup. On Arch Linux ARM the install command is `pkexec /usr/bin/pacman -S --needed rtkit`. A new PipeWire client can then request scheduling through D-Bus. Check the actual scheduling class after the next normal guest start and fresh PipeWire session. Package installation alone does not verify that an existing thread acquired priority.
 4. Compare playback ERR deltas and audible clicks on a comparable call, with the same volume, routes and buffer settings. An improved counter and clean playback together are the acceptance check.
 
+### Keep direct RTKit scheduling across VM starts
+
+On the reference host, the default portal path gave QEMU’s audio thread round-robin priority 1 with a zero real-time CPU limit. Two boots ended shortly afterward. Selecting RTKit directly gave the thread round-robin priority 20 with a 200,000 µs limit, and Windows reached the desktop. A 15-second Windows playback test recorded zero new QEMU or sink errors. Use the following setup to reproduce that configuration per VM.
+
+1. After preparing the VM directory, copy the host’s stock `/usr/share/pipewire/client.conf` into that directory as `pipewire-rtkit-client.conf`. In the existing `libpipewire-module-rt` module’s `args` block, enable these three settings. Keep the remainder of the client configuration, including the native protocol module.
+
+   ```text
+   rtportal.enabled = false
+   rt.time.soft = 200000
+   rt.time.hard = 200000
+   ```
+
+2. Set `pipewire_client_config = "~/VMs/client-a-work/pipewire-rtkit-client.conf"` in the client profile, using your VM’s directory. Render and define the VM as usual. The recipe includes the absolute path as QEMU’s `PIPEWIRE_CONFIG_NAME` in both installation and runtime XML. Keep the file with the VM and include it in backups.
+3. Verify persistence with `virsh -c qemu:///session dumpxml --inactive DOMAIN`. After a cold start, check the running XML for the same path. Match the QEMU audio thread’s PID in `ps -eLo pid,tid,cls,rtprio,comm` and check `grep 'Max realtime timeout' /proc/PID/limits`. The reference host reported `RR 20` and `200000 200000 us`. Also check the desktop and audio under normal load. RTKit policy and limits may differ on other hosts.
+
 ## Camera without effects
 
 Install `v4l-utils`. Run `v4l2-ctl --list-devices`, then `v4l2-ctl -d DEVICE --all` and `v4l2-ctl -d DEVICE --list-formats-ext`. Choose the capture interface. A single webcam may also expose metadata interfaces. Test with `ffplay -f v4l2 -i DEVICE` on Linux and close that preview afterward. Use a stable capture symlink under `/dev/v4l/by-id/` when available. The physical device must offer a mode the patched QEMU backend accepts. The BlurCam route below supplies a known guest-compatible format when raw capture fails.

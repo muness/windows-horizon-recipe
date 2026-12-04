@@ -71,6 +71,11 @@ def render(cfg, install):
             for v in ['-drive', f'if=none,id=cd{i},file={media},format=raw,media=cdrom,readonly=on', '-device', device]:
                 ET.SubElement(cmd, Q + 'arg', value=v)
     cmd.find(Q + 'env').set('value', os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'))
+    if cfg.get('pipewire_client_config'):
+        client_config = Path(path(cfg['pipewire_client_config']))
+        if not client_config.is_file():
+            raise ValueError(f'Missing PipeWire client configuration: {client_config}')
+        ET.SubElement(cmd, Q + 'env', name='PIPEWIRE_CONFIG_NAME', value=str(client_config))
     ET.indent(root)
     return ET.tostring(root, encoding='unicode')
 
