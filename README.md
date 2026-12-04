@@ -2,6 +2,8 @@
 
 Run one Windows 11 ARM VM per client on an ARM64 Linux KVM host. Cisco Secure Client, Omnissa Horizon Client and the Zoom VDI endpoint plugin run inside Windows. The host supplies PipeWire audio, an optional camera and a local Remmina console. Set the VPN gateway and Horizon broker inside each guest using that client’s onboarding instructions.
 
+See the [reproduction audit and handoff checklist](REPRODUCTION.md) for verified components, optional integrations and first-client acceptance tests.
+
 ## Build a new client VM
 
 1. On the host, install libvirt with its session QEMU driver, ARM64 QEMU with KVM, PipeWire and VNC support, qemu-img, swtpm, AArch64 EDK2 firmware, Remmina with its VNC plugin, Python 3.11+ and the Python GObject/AT-SPI bindings. The reconnect helper uses the desktop user’s systemd and accessibility buses. Verify access with `virsh -c qemu:///session list` and check that `/dev/kvm` is accessible to your user.
@@ -13,17 +15,15 @@ Run one Windows 11 ARM VM per client on an ARM64 Linux KVM host. Cisco Secure Cl
    ./recipe prepare
    ./recipe render --install-media > install.xml
    virsh -c qemu:///session define --validate install.xml
-   virsh -c qemu:///session start client-a-work
-   ./recipe view
+   ./recipe open
    ```
 
-5. Boot the installer, install Windows to the NVMe disk and load the ARM64 NetKVM driver when Windows requests networking. On subsequent installation reboots allow Windows to boot from disk. Once installed, shut Windows down normally, then remove both install ISOs from the definition and start the same disk again.
+5. Boot the installer, install Windows to the NVMe disk and load the ARM64 NetKVM driver when Windows requests networking. On subsequent installation reboots allow Windows to boot from disk. Before ejecting the discs, copy the driver directories and any client installers to Windows as described in the handoff checklist. Once installed, shut Windows down normally, then remove the install ISOs from the definition and start the same disk again.
 
    ```sh
    ./recipe render > domain.xml
    virsh -c qemu:///session define --validate domain.xml
-   virsh -c qemu:///session start client-a-work
-   ./recipe view
+   ./recipe open
    ```
 
 6. Install the signed ARM64 VirtIO display driver and its Windows resize service. Stage the files from the driver ISO before ejecting it, or use a separate driver ISO later. From an elevated Windows shell, `pnputil /add-driver X:\path\to\ARM64\*.inf /subdirs /install` installs drivers from your staged directory. Verify the GPU in Device Manager and the resize service with `Get-Service vgpusrv`. See the helper build notes below if display changes do not stick.
@@ -33,7 +33,7 @@ For microphone and speaker routing, raw camera setup, BlurCam installation, live
 
 ## Tray applet
 
-After preparing and defining the VM, run `./recipe tray --profile profile.toml` from your graphical session. The tray needs a StatusNotifier host, system Python with dbus-python, PyGObject and GTK 3, plus `pactl` (PipeWire-Pulse), `udevadm`, `v4l2-ctl` and `notify-send`. To launch at login, add the same command to your desktop autostart with absolute paths to the recipe executable and profile. Use one instance per domain.
+After preparing and defining the VM, run `./recipe tray --profile profile.toml` from your graphical session. The tray needs a StatusNotifier host, system Python with dbus-python, PyGObject and GTK 3, plus `pactl` (PipeWire-Pulse), `udevadm`, `v4l2-ctl` and `notify-send`. Run `./recipe install-desktop --profile profile.toml` to install the per-client application launcher and start the tray on future desktop logins. Only clicking the launcher or selecting Open starts Windows. Keep the checkout and profile at their installed paths. Use one instance per domain.
 
 Click the tray icon to start or open Windows. Right-click for **Camera and sound** and **Resolution**. The device panel saves the guest webcam, microphone and speakers to the selected VM’s inactive definition. Those choices take effect at its next cold start and override profile defaults on future renders via `tray-media.json` in the VM directory. BlurCam’s physical input, background blur and supported BRIO zoom apply live to the shared host feed. For live audio routing, use the Playback and Recording instructions in the media guide.
 
@@ -41,7 +41,7 @@ The resolution menu applies presets from 1600×1000 through 3840×1600 to the ru
 
 ## Daily operation
 
-Start the domain and run `./recipe view`. Remmina opens immediately on the loopback VNC port assigned by libvirt. The helper watches the selected tab for VNC disconnect errors and invokes Reconnect while the domain is running. Change guest resolution with `./recipe resize --size 2560x1600`. This sends a shared VNC desktop-size request. Close Remmina to leave Windows running, or use Windows Shut down. Each command accepts `--profile NAME.local.toml` for additional clients.
+Run `./recipe open` to start or focus the domain. For a missing saved webcam or pinned audio endpoint, it starts with temporary device settings and preserves the saved choices. Use `./recipe view` to open another viewer on an already running domain. Remmina opens immediately on the loopback VNC port assigned by libvirt. The helper watches the selected tab for VNC disconnect errors and invokes Reconnect while the domain is running. Change guest resolution with `./recipe resize --size 2560x1600`. This sends a shared VNC desktop-size request. Close Remmina to leave Windows running, or use Windows Shut down. Each command accepts `--profile NAME.local.toml` for additional clients.
 
 **Cold boot.** The reference Windows guest repeatedly logged Kernel-Boot event 29, failed Fast Startup, and took about 82 seconds to reach kernel boot. Turning Fast Startup off and setting the firmware menu timeout to zero brought the next observed startup down to a few seconds. For that symptom, run the following from elevated Windows PowerShell. The registry change disables hybrid shutdown and leaves hibernation available.
 
@@ -52,16 +52,16 @@ bcdedit /set '{fwbootmgr}' timeout 0
 
 **Sound.** HDA duplex provides Windows Speakers and Line In. Pick Linux PipeWire nodes in the profile if you need a fixed microphone or sink. Verify a Windows test sound and a microphone recording before testing a remote call. Moving to another dock can change node names.
 
-**Camera.** To reproduce the tested QEMU build, clone `https://github.com/steelbrain/qemu-reims-vgpu`, check out `d9f7889ea4c3615377a4c4d36d79a43dcc5cfa29`, and apply `patches/camera/qemu-usb-video.patch` from this repo. In an empty build directory inside that checkout run:
+**Camera.** To build the camera-enabled QEMU for this guest, clone `https://github.com/steelbrain/qemu-reims-vgpu`, check out `d9f7889ea4c3615377a4c4d36d79a43dcc5cfa29`, and apply `patches/camera/qemu-usb-video.patch` from this repo. In an empty build directory inside that checkout run:
 
 ```sh
-../configure --target-list=aarch64-softmmu --enable-kvm --enable-pvg --enable-gnutls --enable-vnc --disable-docs --disable-werror
+../configure --target-list=aarch64-softmmu --enable-kvm --disable-pvg --enable-gnutls --enable-vnc --disable-docs --disable-werror
 ninja qemu-system-aarch64
 ./qemu-system-aarch64 -device help | grep usb-video
 ./qemu-system-aarch64 -audiodev help
 ```
 
-The reference host used this custom build on Asahi Linux. Check for the PipeWire backend. Set `emulator` to the resulting executable. Set `camera` to a verified V4L2 capture device (physical camera or running virtual camera producer). On the reference host BlurCam produced frames on a v4l2loopback device. Verify the label and supported formats with `v4l2-ctl -d DEVICE --all`; device numbers can change across boots. The guest webcam uses USB port 2. With Windows powered off, render and redefine the domain to apply hardware changes. In Windows camera settings, confirm the preview moves before testing Horizon or Zoom.
+The reference binary also included the separate reims-vgpu library with PVG enabled. This Windows VM uses VirtIO GPU; the command above omits that optional dependency. Install the PipeWire and GnuTLS development files and the camera conversion dependencies (libturbojpeg ≥3, libswscale and libavutil) before configuring. The reference host used this custom build on Asahi Linux. Check for the PipeWire backend. Set `emulator` to the resulting executable. Set `camera` to a verified V4L2 capture device (physical camera or running virtual camera producer). On the reference host BlurCam produced frames on a v4l2loopback device. Verify the label and supported formats with `v4l2-ctl -d DEVICE --all`; device numbers can change across boots. The guest webcam uses USB port 2. With Windows powered off, render and redefine the domain to apply hardware changes. In Windows camera settings, confirm the preview moves before testing Horizon or Zoom.
 
 **Saving a signed-in session.** HDA supports disk save/restore. The custom QEMU webcam crashed the VM when Windows opened a camera carried through a restore. The verified sequence booted without the USB webcam frontend, saved the signed-in VM to a private file, restored it, then hot-added the frontend to its V4L2 backend on port 2. That trial took 2.86 s to save and 2.40 s to restore. This recipe provides cold start as its normal workflow. Avoid a generic managed save with the webcam attached. A VM memory image is single-use once the writable guest disk advances and contains signed-in session data.
 

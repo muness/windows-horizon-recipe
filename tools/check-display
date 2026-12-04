@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+vm=${1:?domain}
+launcher_dir=$(dirname -- "$0")
+virsh=(virsh -q -c qemu:///session)
+export LC_ALL=C
+
+# Probe QEMU's own framebuffer. A failed probe is unknown, never a reason
+# to send keys to Windows.
+display_state() {
+    local result screen_text
+    rm -f -- "$check_dir/screen.ppm"
+    result=$(timeout 5 "${virsh[@]}" qemu-monitor-command "$vm" \
+        '{"execute":"screendump","arguments":{"filename":"'"$check_dir"'/screen.ppm","device":"video0","head":0}}') || return 2
+    [[ $result == *'"return"'* && -s $check_dir/screen.ppm ]] || return 2
+    screen_text=$(timeout 5 tesseract "$check_dir/screen.ppm" stdout 2>/dev/null) || return 2
+    if grep -Eiq '^[[:space:]]*(display output is not active|guest has not initialized the display)[.!]?[[:space:]]*$' <<< "$screen_text"; then
+        return 1
+    fi
+    return 0
+}
+
+check_display() (
+    local check_dir status i
+    local probe_count=${1:-14} viewer_pid=${2:-}
+    command -v tesseract >/dev/null || exit 2
+    exec 9>"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$vm-display-check.lock"
+    flock -w 65 9 || exit 2
+    check_dir=$(mktemp -d)
+    trap 'rm -rf -- "$check_dir"' EXIT
+
+    for ((i = 0; i < probe_count; i++)); do
+        if display_state; then
+            sleep 2
+            if display_state; then exit 0; fi
+        fi
+        sleep 3
+    done
+    [[ $("${virsh[@]}" domstate "$vm") == running ]] || exit 2
+    status=0
+    display_state || status=$?
+    [[ $status == 1 ]] || exit 2
+    if [[ -n $viewer_pid ]] && ! kill -0 "$viewer_pid" 2>/dev/null; then exit 2; fi
+
+    notify-send 'Windows ARM' 'Windows has not activated its display. Resetting the display selection.'
+    timeout 5 "${virsh[@]}" qemu-monitor-command "$vm" --hmp 'sendkey meta_l-p' >/dev/null
+    sleep 2
+    timeout 5 "${virsh[@]}" qemu-monitor-command "$vm" --hmp 'sendkey home' >/dev/null
+    timeout 5 "${virsh[@]}" qemu-monitor-command "$vm" --hmp 'sendkey ret' >/dev/null
+    for ((i = 0; i < 10; i++)); do
+        if display_state; then
+            notify-send 'Windows ARM' 'Windows display is active again.'
+            exit 0
+        fi
+        sleep 2
+    done
+    notify-send 'Windows ARM' 'The display is still inactive after the reset.'
+    exit 1
+)
+
+check_display 14

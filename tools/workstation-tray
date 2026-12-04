@@ -36,6 +36,7 @@ RESOLUTIONS = {
 }
 ACTIONS = {
     1: ("Open " + DOMAIN, [str(RECIPE), "open", "--profile", str(PROFILE)]),
+    3: ("Virtual machine settings", ["virt-manager", "--connect", "qemu:///session", "--show-domain-editor", DOMAIN]),
     2: ("Camera and sound", [str(TOOLS / "media-panel"), str(PROFILE)]),
 }
 

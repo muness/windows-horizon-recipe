@@ -1,7 +1,7 @@
 domain = "client-a-work"
 directory = "~/VMs/client-a-work"
 emulator = "/usr/bin/qemu-system-aarch64"
-machine = "virt-11.2"
+machine = "virt-11.1"
 firmware = "/usr/share/edk2/aarch64/QEMU_EFI.fd"
 vars_template = "/usr/share/edk2/aarch64/QEMU_VARS.fd"
 windows_iso = "~/Downloads/Windows11_Arm64.iso"
@@ -11,3 +11,8 @@ input = ""
 output = ""
 # Set to a V4L2 capture device only with the usb-video capable QEMU build.
 camera = ""
+
+# Optional read-only disc for guest setup scripts and approved installers.
+tools_iso = ""
+# Optional CPU affinity. Choose IDs from this host's lscpu output.
+cpu_set = ""

@@ -7,6 +7,7 @@ import re
 import subprocess
 import shutil
 import uuid
+import tempfile
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -35,7 +36,12 @@ def render(cfg, install):
     identity = directory / 'domain.uuid'
     if identity.is_file():
         ET.SubElement(root, 'uuid').text = str(uuid.UUID(identity.read_text().strip()))
+        # Derive the same private MAC for both the install and runtime definitions.
+        mac = bytes.fromhex('525400') + uuid.UUID(identity.read_text().strip()).bytes[-3:]
+        ET.SubElement(root.find('devices/interface'), 'mac', address=mac.hex(':'))
     root.find('os/type').set('machine', cfg['machine'])
+    if cfg.get('cpu_set'):
+        root.find('vcpu').set('cpuset', cfg['cpu_set'])
     cmd = root.find(Q + 'commandline')
     args = cmd.findall(Q + 'arg')
     for flag, arg in zip(args[::2], args[1::2]):
@@ -54,9 +60,12 @@ def render(cfg, install):
                 cmd.remove(flag)
                 cmd.remove(arg)
     if install:
-        for i, key in enumerate(('windows_iso', 'drivers_iso')):
+        images = ['windows_iso', 'drivers_iso']
+        if cfg.get('tools_iso'):
+            images.append('tools_iso')
+        for i, key in enumerate(images):
             media = option(path(cfg[key]))
-            device = f'usb-storage,drive=cd{i},bus=avusb.0,port={3+i}'
+            device = f'usb-storage,drive=cd{i},bus=avusb.0,port={(3, 4, 1)[i]}'
             if i == 0:
                 device += ',bootindex=0'
             for v in ['-drive', f'if=none,id=cd{i},file={media},format=raw,media=cdrom,readonly=on', '-device', device]:
@@ -66,9 +75,32 @@ def render(cfg, install):
     return ET.tostring(root, encoding='unicode')
 
 
+def install_desktop(domain, profile):
+    def quoted(arg):
+        # Desktop Entry Exec has its own quoting and percent field codes.
+        value = str(arg).replace('%', '%%')
+        for char in ('\\', '"', '`', '$'):
+            value = value.replace(char, '\\' + char)
+        return '"' + value.replace('\\', '\\\\') + '"'
+
+    locations = [
+        (Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'applications', 'open'),
+        (Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'autostart', 'tray')
+    ]
+    for directory, action in locations:
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f'horizon-{domain}-{action}.desktop'
+        command = ' '.join(quoted(arg) for arg in (ROOT / 'recipe', action, '--profile', profile))
+        with tempfile.NamedTemporaryFile('w', dir=directory, delete=False) as f:
+            f.write(f'[Desktop Entry]\nType=Application\nName={domain} workstation\n'
+                    f'Exec={command}\nIcon=computer\nTerminal=false\nCategories=System;\n')
+        os.replace(f.name, target)
+        print(target)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['prepare', 'render', 'view', 'resize', 'tray', 'open'])
+    parser.add_argument('action', choices=['prepare', 'render', 'view', 'resize', 'tray', 'open', 'install-desktop'])
     parser.add_argument('--profile', default='profile.toml')
     parser.add_argument('--install-media', action='store_true')
     parser.add_argument('--size')
@@ -78,17 +110,23 @@ def main():
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', domain):
         parser.error('Use a simple libvirt domain name')
     directory = Path(path(cfg['directory']))
+    if a.action == 'install-desktop':
+        install_desktop(domain, Path(a.profile).resolve())
+        return
     if a.action == 'tray':
         os.execl(str(ROOT / 'tools/workstation-tray'), 'workstation-tray', str(Path(a.profile).resolve()))
     if a.action == 'open':
-        state = subprocess.check_output([*VIRSH, 'domstate', domain], env={**os.environ, 'LC_ALL': 'C'}, text=True).strip()
-        if state in ('shut off', 'paused'):
-            subprocess.run([*VIRSH, 'start' if state == 'shut off' else 'resume', domain], check=True)
+        subprocess.run([ROOT / 'tools/start-domain', domain], check=True)
     if a.action == 'prepare':
         directory = Path(path(cfg['directory']))
         for key in ('emulator', 'firmware', 'vars_template', 'windows_iso', 'drivers_iso'):
             if not Path(path(cfg[key])).is_file():
                 parser.error(f'Missing {key}: {cfg[key]}')
+        if cfg.get('tools_iso') and not Path(path(cfg['tools_iso'])).is_file():
+            parser.error('Missing tools_iso')
+        machines = subprocess.check_output([path(cfg['emulator']), '-machine', 'help'], text=True)
+        if cfg['machine'] not in {line.split()[0] for line in machines.splitlines() if line.strip()}:
+            parser.error(f"Machine {cfg['machine']} is unavailable in the selected QEMU")
         if domain in subprocess.check_output([*VIRSH, 'list', '--all', '--name'], text=True).splitlines():
             parser.error(f'Domain {domain} already exists')
         # Exclusive creation protects existing guests and firmware state.
@@ -113,9 +151,24 @@ def main():
             parser.error('Pass --size WIDTHxHEIGHT')
         subprocess.run([ROOT / 'tools/fit-vnc-window', a.size, display], check=True)
         return
+    if shutil.which('tesseract'):
+        unit = 'horizon-display-check-' + domain
+        if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', unit]).returncode:
+            subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--unit', unit,
+                            str(ROOT / 'tools/check-display'), domain])
+    if a.action == 'open' and shutil.which('hyprctl') and os.getenv('HYPRLAND_INSTANCE_SIGNATURE'):
+        try:
+            clients = json.loads(subprocess.check_output(['hyprctl', 'clients', '-j'], text=True, timeout=2))
+            for window in clients:
+                if window.get('mapped') and window['title'] == domain and window['class'].lower().endswith('remmina'):
+                    selector = json.dumps('address:' + window['address'])
+                    subprocess.run(['hyprctl', 'eval', f'hl.dispatch(hl.dsp.focus({{window={selector}}}))'], check=True)
+                    return
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
     runtime = Path(os.environ['XDG_RUNTIME_DIR'])
     profile = runtime / (domain + '.remmina')
-    profile.write_text(f'[remmina]\nname={domain}\nprotocol=VNC\nserver=127.0.0.1:{5900+int(match[1])}\nscale=1\nscaler_expand=1\nviewmode=4\nshared=1\n')
+    profile.write_text(f'[remmina]\nname={domain}\nprotocol=VNC\nserver=127.0.0.1:{5900+int(match[1])}\nscale=1\nscaler_expand=1\nviewmode=4\ndisableencryption=1\nshared=1\n')
     unit = 'horizon-viewer-reconnect-' + domain
     if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', unit]).returncode:
         subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--unit', unit,

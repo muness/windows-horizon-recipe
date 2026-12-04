@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+"""Start from the installed definition, with one-boot fallbacks for detached devices."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+Q = '{http://libvirt.org/schemas/domain/qemu/1.0}'
+ET.register_namespace('qemu', Q[1:-1])
+V = ['virsh', '-c', 'qemu:///session']
+
+
+def temporary_devices(root):
+    cmd = root.find(Q + 'commandline')
+    args = cmd.findall(Q + 'arg')
+    changes = []
+    for f, a in zip(args[::2], args[1::2]):
+        val = a.get('value')
+        if f.get('value') == '-videodev' and val.startswith('v4l2,id=cam,device='):
+            path = val.partition('device=')[2].replace(',,', ',')
+            formats = subprocess.run(['v4l2-ctl', '-d', path, '--list-formats'], capture_output=True, text=True)
+            if formats.returncode or not any(code in formats.stdout for code in ("'NV12'", "'YUYV'")):
+                cmd.remove(f)
+                cmd.remove(a)
+                for oldflag, oldarg in zip(args[::2], args[1::2]):
+                    if 'id=windows-camera' in oldarg.get('value').split(','):
+                        cmd.remove(oldflag)
+                        cmd.remove(oldarg)
+                changes.append('Camera unavailable for this boot')
+        if f.get('value') == '-audiodev' and val.startswith('pipewire,'):
+            fields = val.replace(',,', '\0').split(',')
+            for prefix, kind in [('in.name=', 'sources'), ('out.name=', 'sinks')]:
+                for field in fields.copy():
+                    if field.startswith(prefix):
+                        devices = json.loads(subprocess.check_output(['pactl', '-f', 'json', 'list', kind]))
+                        if field[len(prefix):].replace('\0', ',') not in {d['name'] for d in devices}:
+                            fields.remove(field)
+                            changes.append(f'Using host default for {kind}')
+            a.set('value', ','.join(fields).replace('\0', ',,'))
+    return changes
+
+
+def start(domain):
+    state = subprocess.check_output([*V, 'domstate', domain], text=True, env={**os.environ,'LC_ALL':'C'}).strip()
+    if state == 'paused':
+        subprocess.run([*V, 'resume', domain], check=True)
+    elif state == 'shut off':
+        root = ET.fromstring(subprocess.check_output([*V, 'dumpxml', '--inactive', domain]))
+        changes = temporary_devices(root)
+        if changes:
+            with tempfile.NamedTemporaryFile(suffix='.xml') as f:
+                ET.ElementTree(root).write(f, encoding='utf-8')
+                f.flush()
+                subprocess.run([*V, 'create', '--validate', f.name], check=True)
+            print('; '.join(changes), file=sys.stderr)
+        else:
+            subprocess.run([*V, 'start', domain], check=True)
+    elif state != 'running':
+        raise SystemExit(f'{domain}: {state}')
+
+
+if __name__ == '__main__':
+    start(sys.argv[1])
