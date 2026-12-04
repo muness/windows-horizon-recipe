@@ -31,6 +31,14 @@ Run one Windows 11 ARM VM per client on an ARM64 Linux KVM host. Cisco Secure Cl
 
 For microphone and speaker routing, raw camera setup, BlurCam installation, live source switching and end-to-end tests, see the [audio and camera guide](media/README.md).
 
+## Tray applet
+
+After preparing and defining the VM, run `./recipe tray --profile profile.toml` from your graphical session. The tray needs a StatusNotifier host, system Python with dbus-python, PyGObject and GTK 3, plus `pactl` (PipeWire-Pulse), `udevadm`, `v4l2-ctl` and `notify-send`. To launch at login, add the same command to your desktop autostart with absolute paths to the recipe executable and profile. Use one instance per domain.
+
+Click the tray icon to start or open Windows. Right-click for **Camera and sound** and **Resolution**. The device panel saves the guest webcam, microphone and speakers to the selected VM’s inactive definition. Those choices take effect at its next cold start and override profile defaults on future renders via `tray-media.json` in the VM directory. BlurCam’s physical input, background blur and supported BRIO zoom apply live to the shared host feed. For live audio routing, use the Playback and Recording instructions in the media guide.
+
+The resolution menu applies presets from 1600×1000 through 3840×1600 to the running desktop. **Fit to window** and automatic reapplication when the viewer opens use Hyprland window geometry. Other desktops can apply the presets while Windows is running. Resolution changes require the guest resize driver.
+
 ## Daily operation
 
 Start the domain and run `./recipe view`. Remmina opens immediately on the loopback VNC port assigned by libvirt. The helper watches the selected tab for VNC disconnect errors and invokes Reconnect while the domain is running. Change guest resolution with `./recipe resize --size 2560x1600`. This sends a shared VNC desktop-size request. Close Remmina to leave Windows running, or use Windows Shut down. Each command accepts `--profile NAME.local.toml` for additional clients.

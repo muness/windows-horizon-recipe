@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -67,7 +68,7 @@ def render(cfg, install):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['prepare', 'render', 'view', 'resize'])
+    parser.add_argument('action', choices=['prepare', 'render', 'view', 'resize', 'tray', 'open'])
     parser.add_argument('--profile', default='profile.toml')
     parser.add_argument('--install-media', action='store_true')
     parser.add_argument('--size')
@@ -76,6 +77,13 @@ def main():
     domain = cfg['domain']
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', domain):
         parser.error('Use a simple libvirt domain name')
+    directory = Path(path(cfg['directory']))
+    if a.action == 'tray':
+        os.execl(str(ROOT / 'tools/workstation-tray'), 'workstation-tray', str(Path(a.profile).resolve()))
+    if a.action == 'open':
+        state = subprocess.check_output([*VIRSH, 'domstate', domain], env={**os.environ, 'LC_ALL': 'C'}, text=True).strip()
+        if state in ('shut off', 'paused'):
+            subprocess.run([*VIRSH, 'start' if state == 'shut off' else 'resume', domain], check=True)
     if a.action == 'prepare':
         directory = Path(path(cfg['directory']))
         for key in ('emulator', 'firmware', 'vars_template', 'windows_iso', 'drivers_iso'):
@@ -90,6 +98,10 @@ def main():
         subprocess.run(['qemu-img', 'create', '-f', 'qcow2', directory / 'windows.qcow2', '100G'], check=True)
         return
     if a.action == 'render':
+        saved = directory / 'tray-media.json'
+        if saved.exists():
+            prefs = json.loads(saved.read_text())
+            cfg.update({key: prefs[key] for key in ('camera', 'input', 'output')})
         print(render(cfg, a.install_media))
         return
     display = subprocess.check_output([*VIRSH, 'vncdisplay', domain], text=True).strip()

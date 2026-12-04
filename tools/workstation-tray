@@ -1,0 +1,259 @@
+#!/usr/bin/python3
+"""Tray controls for the selected Windows VM."""
+import sys
+import tomllib
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+PROFILE = Path(sys.argv[1]).resolve()
+CONFIG = tomllib.loads(PROFILE.read_text())
+DOMAIN = CONFIG["domain"]
+TOOLS = Path(__file__).resolve().parent
+RECIPE = TOOLS.parent / "recipe"
+ITEM = "org.kde.StatusNotifierItem"
+WATCHER = "org.kde.StatusNotifierWatcher"
+BUS_NAME = ITEM + ".client_" + hashlib.sha256(DOMAIN.encode()).hexdigest()[:16]
+MENU = "com.canonical.dbusmenu"
+PROPS = "org.freedesktop.DBus.Properties"
+VM_DIR = TOOLS
+RESOLUTION_FILE = Path(CONFIG["directory"]).expanduser() / "tray-resolution"
+RESOLUTION_MENU = 4
+RESOLUTIONS = {
+    6: ("1600×1000", "1600x1000"),
+    7: ("1920×1200", "1920x1200"),
+    5: ("2560×1600", "2560x1600"),
+    9: ("2880×1200 (ultrawide)", "2880x1200"),
+    10: ("3840×1600 (native ultrawide)", "3840x1600"),
+    8: ("Fit to window", "fit"),
+}
+ACTIONS = {
+    1: ("Open " + DOMAIN, [str(RECIPE), "open", "--profile", str(PROFILE)]),
+    2: ("Camera and sound", [str(TOOLS / "media-panel"), str(PROFILE)]),
+}
+
+
+def launch(action):
+    subprocess.Popen(["systemd-run", "--user", "--collect", "--quiet", *ACTIONS[action][1]])
+
+
+class Item(dbus.service.Object):
+    def __init__(self, name):
+        super().__init__(name, "/StatusNotifierItem")
+        self.state = "status unavailable"
+        self.refresh()
+        GLib.timeout_add_seconds(12, self.refresh)
+
+    def refresh(self):
+        try:
+            result = subprocess.check_output(
+                ["virsh", "-q", "-c", "qemu:///session", "domstate", DOMAIN],
+                stderr=subprocess.DEVNULL, text=True, timeout=2,
+                env={**os.environ, "LC_ALL": "C"})
+            state = result.strip() or "status unavailable"
+        except (OSError, subprocess.SubprocessError):
+            state = "status unavailable"
+        if state != self.state:
+            self.state = state
+            self.NewIcon()
+            self.NewToolTip()
+            self.NewTitle()
+        return GLib.SOURCE_CONTINUE
+
+    @dbus.service.method(PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if interface != ITEM:
+            return {}
+        icon = "computer" if self.state == "running" else "computer-symbolic"
+        title = f"{DOMAIN} · {self.state}"
+        return {
+            "Category": dbus.String("ApplicationStatus"),
+            "Id": dbus.String(DOMAIN),
+            "Title": dbus.String(title),
+            "Status": dbus.String("Active"),
+            "IconName": dbus.String(icon),
+            "ItemIsMenu": dbus.Boolean(False),
+            "Menu": dbus.ObjectPath("/Menu"),
+            "ToolTip": dbus.Struct(
+                (icon, dbus.Array([], signature="(iiay)"), title,
+                 "Click to open Windows. Right-click for camera, sound and resolution."),
+                signature="sa(iiay)ss"),
+        }
+
+    @dbus.service.method(PROPS, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        values = self.GetAll(interface)
+        if prop not in values:
+            raise dbus.exceptions.DBusException("Unknown property", name="org.freedesktop.DBus.Error.UnknownProperty")
+        return values[prop]
+
+    @dbus.service.signal(ITEM)
+    def NewIcon(self):
+        pass
+
+    @dbus.service.signal(ITEM)
+    def NewTitle(self):
+        pass
+
+    @dbus.service.signal(ITEM)
+    def NewToolTip(self):
+        pass
+
+    @dbus.service.method(ITEM, in_signature="ii", out_signature="")
+    def Activate(self, x, y):
+        launch(1)
+
+    @dbus.service.method(ITEM, in_signature="ii", out_signature="")
+    def SecondaryActivate(self, x, y):
+        launch(2)
+
+    @dbus.service.method(ITEM, in_signature="ii", out_signature="")
+    def ContextMenu(self, x, y):
+        # Tray hosts render /Menu. Camera controls are a fallback for others.
+        launch(2)
+
+
+class Menu(dbus.service.Object):
+    def __init__(self, name):
+        super().__init__(name, "/Menu")
+        self.resize_process = None
+        self.pending = None
+        self.last_fit = None
+        self.mode = RESOLUTION_FILE.read_text().strip() if RESOLUTION_FILE.exists() else ""
+        GLib.timeout_add_seconds(2, self.sync_resolution)
+
+    def sync_resolution(self):
+        if self.resize_process is not None:
+            process, size, notify = self.resize_process
+            result = process.poll()
+            if result is None:
+                return True
+            self.resize_process = None
+            if notify:
+                label = size.replace("x", "×")
+                message = {
+                    0: f"Windows is now {label}.",
+                    1: f"Windows did not accept {label}.",
+                    2: "Could not reconnect the viewer. Open Windows from the tray.",
+                }.get(result, "The resolution change did not finish.")
+                subprocess.Popen(["notify-send", "Windows resolution", message])
+
+        target, notify = self.pending, True
+        if target is None and self.mode in {v[1] for v in RESOLUTIONS.values()}:
+            notify = False
+            try:
+                windows = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], timeout=1))
+                window = next((w for w in windows if w.get("mapped") and
+                               w["title"] == DOMAIN and w["class"].lower().endswith("remmina")), None)
+                if not window:
+                    self.last_fit = None
+                    return True
+                width, height = window["size"]
+                target = self.mode if self.mode != "fit" else f"{max(640, width // 2 * 2)}x{max(480, height // 2 * 2)}"
+                key = (window["address"], target)
+                if self.last_fit == key:
+                    return True
+                self.last_fit = key
+            except (ValueError, OSError, subprocess.SubprocessError):
+                return True
+        self.pending = None
+        if target:
+            try:
+                display = subprocess.check_output(
+                    ["virsh", "-q", "-c", "qemu:///session", "vncdisplay", DOMAIN],
+                    text=True, timeout=2, stderr=subprocess.DEVNULL).strip()
+                command = [VM_DIR / "fit-vnc-window", target, display]
+                if notify:
+                    command.append("--reconnect-remmina")
+                process = subprocess.Popen(command)
+                self.resize_process = (process, target, notify)
+            except (OSError, subprocess.SubprocessError):
+                if notify:
+                    subprocess.Popen(["notify-send", "Windows resolution", "Saved for the next VM launch."])
+        return True
+
+    def select_resolution(self, mode):
+        RESOLUTION_FILE.write_text(mode + "\n")
+        self.mode = mode
+        self.pending = None if mode == "fit" else mode
+        self.last_fit = None
+        self.sync_resolution()
+
+    def properties(self, item):
+        if item == 0:
+            return {"children-display": dbus.String("submenu")}
+        if item == RESOLUTION_MENU:
+            return {"label": dbus.String("Resolution"), "children-display": dbus.String("submenu")}
+        label = (RESOLUTIONS if item in RESOLUTIONS else ACTIONS)[item][0]
+        return {"label": dbus.String(label), "enabled": dbus.Boolean(True),
+                "visible": dbus.Boolean(True)}
+
+    def layout(self, item, depth, variant=0):
+        ids = {0: (*ACTIONS, RESOLUTION_MENU), RESOLUTION_MENU: RESOLUTIONS}
+        next_depth = -1 if depth < 0 else depth - 1
+        children = [self.layout(child, next_depth, 1) for child in ids.get(item, ())] if depth else []
+        return dbus.Struct((dbus.Int32(item), dbus.Dictionary(self.properties(item), signature="sv"),
+                            dbus.Array(children, signature="v")),
+                           signature="ia{sv}av", variant_level=variant)
+
+    @dbus.service.method(MENU, in_signature="iias", out_signature="u(ia{sv}av)")
+    def GetLayout(self, parent, depth, properties):
+        return dbus.UInt32(1), self.layout(int(parent), depth)
+
+    @dbus.service.method(MENU, in_signature="aias", out_signature="a(ia{sv})")
+    def GetGroupProperties(self, ids, properties):
+        return [(item, self.properties(int(item))) for item in ids
+                if item in (0, RESOLUTION_MENU) or item in ACTIONS or item in RESOLUTIONS]
+
+    @dbus.service.method(MENU, in_signature="isvu", out_signature="")
+    def Event(self, item, event, data, timestamp):
+        if event == "clicked" and item in ACTIONS:
+            launch(int(item))
+        if event == "clicked" and item in RESOLUTIONS:
+            self.select_resolution(RESOLUTIONS[item][1])
+
+    @dbus.service.method(MENU, in_signature="i", out_signature="b")
+    def AboutToShow(self, item):
+        return False
+
+    @dbus.service.method(PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if interface != MENU:
+            return {}
+        return {"Version": dbus.UInt32(3), "TextDirection": dbus.String("ltr"),
+                "Status": dbus.String("normal"), "IconThemePath": dbus.Array([], signature="s")}
+
+    @dbus.service.method(PROPS, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        values = self.GetAll(interface)
+        if prop not in values:
+            raise dbus.exceptions.DBusException("Unknown property", name="org.freedesktop.DBus.Error.UnknownProperty")
+        return values[prop]
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    name = dbus.service.BusName(BUS_NAME, bus)
+    item, menu = Item(name), Menu(name)
+
+    def register(*_):
+        try:
+            watcher = dbus.Interface(bus.get_object(WATCHER, "/StatusNotifierWatcher"), WATCHER)
+            watcher.RegisterStatusNotifierItem(BUS_NAME, timeout=2)
+        except dbus.DBusException:
+            pass
+
+    bus.watch_name_owner(WATCHER, lambda owner: register() if owner else None)
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

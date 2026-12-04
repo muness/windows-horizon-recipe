@@ -1,0 +1,163 @@
+#!/usr/bin/python3
+"""Select workstation hardware and change the host BlurCam feed."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import tomllib
+import xml.etree.ElementTree as ET
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+
+Q = "{http://libvirt.org/schemas/domain/qemu/1.0}"
+ET.register_namespace("qemu", Q[1:-1])
+VIRSH = ["virsh", "-c", "qemu:///session"]
+
+
+def run(*args):
+    result = subprocess.run(args, text=True, capture_output=True, timeout=10)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"{args[0]} failed")
+    return result.stdout
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
+        out.write(value)
+    os.replace(out.name, path)
+
+
+def update_devices(root, settings):
+    cmd = root.find(Q + "commandline")
+    if cmd is None:
+        raise ValueError("Missing workstation QEMU configuration")
+    args = cmd.findall(Q + "arg")
+    audio = next((arg for arg in args if arg.get("value", "").startswith("pipewire,id=winaudio")), None)
+    if audio is None:
+        raise ValueError("Missing workstation PipeWire device")
+    # Split QEMU keyval fields while preserving escaped literal commas.
+    fields = audio.get("value").replace(",,", "\0").split(",")
+    fields = [s.replace("\0", ",,") for s in fields if not s.startswith(("in.name=", "out.name="))]
+    for key, field in (("input", "in.name"), ("output", "out.name")):
+        if settings[key]:
+            fields.append(field + "=" + settings[key].replace(",", ",,"))
+    audio.set("value", ",".join(fields))
+    for flag, arg in zip(args, args[1:]):
+        if ((flag.get("value") == "-videodev" and "id=cam" in arg.get("value").split(",")) or
+            (flag.get("value") == "-device" and "id=windows-camera" in arg.get("value").split(","))):
+            cmd.remove(flag)
+            cmd.remove(arg)
+    if settings["camera"]:
+        for value in ["-videodev", "v4l2,id=cam,device=" + settings["camera"].replace(",", ",,"),
+                      "-device", "usb-video,id=windows-camera,bus=avusb.0,videodev=cam,port=2"]:
+            ET.SubElement(cmd, Q + "arg", value=value)
+
+
+def cameras():
+    devices = {}
+    for p in sorted(Path("/sys/class/video4linux").glob("video*/name")):
+        node = "/dev/" + p.parent.name
+        info = run("udevadm", "info", "-q", "property", "-n", node)
+        if ":capture:" in info or p.read_text().strip() == "BlurCam":
+            devices[node] = p.read_text().strip()
+    return devices
+
+
+def main(profile):
+    cfg = tomllib.loads(profile.read_text())
+    domain = cfg["domain"]
+    saved = Path(cfg["directory"]).expanduser() / "tray-media.json"
+    if saved.exists():
+        cfg.update(json.loads(saved.read_text()))
+    win = Gtk.Window(title=domain + " · Camera and sound")
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7, margin=14)
+    win.add(box)
+    def choice(label, options, selected):
+        box.add(Gtk.Label(label=label, xalign=0))
+        widget = Gtk.ComboBoxText()
+        for key, desc in options.items():
+            widget.append(key, desc)
+        if selected not in options:
+            widget.append(selected, selected + " (configured)")
+        widget.set_active_id(selected)
+        box.add(widget)
+        return widget
+
+    cams = cameras()
+    picks = {"camera": choice("Guest camera", {"": "Off", **cams}, cfg.get("camera", ""))}
+    for key, role, kind in [("input", "Microphone", "sources"), ("output", "Speakers", "sinks")]:
+        nodes = json.loads(run("pactl", "-f", "json", "list", kind))
+        picks[key] = choice(role, {"": "Host default", **{n["name"]: n["description"] for n in nodes
+                            if not n["name"].endswith(".monitor")}}, cfg.get(key, ""))
+    def save_devices():
+        settings = {k: w.get_active_id() for k, w in picks.items()}
+        root = ET.fromstring(run(*VIRSH, "dumpxml", "--inactive", domain))
+        if root.findtext("uuid") != (saved.parent / "domain.uuid").read_text().strip():
+            raise ValueError("VM identity does not match the profile")
+        update_devices(root, settings)
+        with tempfile.NamedTemporaryFile(suffix=".xml") as f:
+            ET.ElementTree(root).write(f, encoding="utf-8")
+            f.flush()
+            run(*VIRSH, "define", "--validate", f.name)
+        write(saved, json.dumps(settings) + "\n")
+        return "Saved for the next cold start."
+
+    status = Gtk.Label(xalign=0, wrap=True)
+    def button(label, callback):
+        widget = Gtk.Button(label=label)
+        def click(*_):
+            try:
+                status.set_text(callback())
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                status.set_text(str(exc))
+        widget.connect("clicked", click)
+        box.add(widget)
+    button("Save VM devices", save_devices)
+
+    folder = Path.home() / ".config/blurcam"
+    sourcefile = folder / "source"
+    config = folder / "config.json"
+    source = choice("BlurCam physical input (live)", {"off": "Off", **{v: v for v in cams.values() if v != "BlurCam"}},
+                    sourcefile.read_text().strip() if sourcefile.exists() else "off")
+    blur = Gtk.CheckButton(label="Background blur")
+    blur.set_active((json.loads(config.read_text()) if config.exists() else {}).get("blur", 35) > 1)
+    box.add(blur)
+    zoom = Gtk.SpinButton.new_with_range(100, 500, 10)
+    box.add(Gtk.Label(label="BRIO zoom (%)", xalign=0))
+    box.add(zoom)
+    def refresh_zoom(*_):
+        zoom.set_sensitive(False)
+        for node, label in cams.items():
+            if label == source.get_active_id() and "BRIO" in label.upper():
+                try:
+                    value = int(run("v4l2-ctl", "-d", node, "-C", "zoom_absolute").rsplit(":", 1)[1])
+                    zoom.set_value(value)
+                    zoom.set_sensitive(True)
+                    break
+                except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+                    continue
+    source.connect("changed", refresh_zoom)
+    refresh_zoom()
+    def apply_blur():
+        settings = json.loads(config.read_text()) if config.exists() else {}
+        settings["blur"] = 151 if blur.get_active() else 1
+        write(config, json.dumps(settings) + "\n")
+        write(sourcefile, source.get_active_id() + "\n")
+        if zoom.get_sensitive():
+            node = next(n for n, label in cams.items() if label == source.get_active_id())
+            run("v4l2-ctl", "-d", node, "-c", f"zoom_absolute={zoom.get_value_as_int()}")
+        return "Applied to the shared host BlurCam feed."
+    button("Apply BlurCam now", apply_blur)
+    box.add(status)
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))
