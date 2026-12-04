@@ -45,6 +45,10 @@ Click the tray icon to start or open Windows. Right-click **Camera, sound and di
 
 Saved audio and guest camera choices are written to the inactive VM definition and to `tray-media.json` in the VM directory for future renders.
 
+**Tray lifetime.** The tray can start before libvirt. Its status and resolution probes use read-only connections with daemon auto-spawn disabled. When you explicitly open Windows, the launcher starts the domain from a separate systemd user scope. That scope lasts while its processes are alive, including a session daemon it starts. The same isolation applies to actions opened from the tray.
+
+**Upgrading an existing installation.** Updating these files cannot move a running QEMU process or libvirt daemon out of an older tray service’s control group. If you are unsure who owns a running guest, leave its tray running through the session. After a normal Windows shutdown, end the old desktop session and use the updated recipe on the next login.
+
 The resolution menu applies presets from 1600×1000 through 3840×1600 to the running desktop. **Fit to window** and automatic reapplication when the viewer opens use Hyprland window geometry. Other desktops can apply the presets while Windows is running. Resolution changes require the guest resize driver.
 
 For pixel-matched ultrawide sizing and Windows virtual-desktop shortcuts, see the [viewer guide](VIEWER.md).

@@ -43,7 +43,16 @@ ACTIONS = {
 
 
 def launch(action):
-    subprocess.Popen(["systemd-run", "--user", "--collect", "--quiet", *ACTIONS[action][1]])
+    # A scope stays alive for its descendants, even after a GUI launcher exits.
+    subprocess.Popen(["systemd-run", "--user", "--scope", "--collect", "--quiet", "--", *ACTIONS[action][1]])
+
+
+def query_domain(command):
+    # Even domstate can auto-spawn the session daemon on first contact.
+    return subprocess.check_output(
+        ["virsh", "--readonly", "-q", "-c", "qemu:///session", command, DOMAIN],
+        stderr=subprocess.DEVNULL, text=True, timeout=2,
+        env={**os.environ, "LC_ALL": "C", "LIBVIRT_AUTOSTART": "0"}).strip()
 
 
 class Item(dbus.service.Object):
@@ -55,11 +64,7 @@ class Item(dbus.service.Object):
 
     def refresh(self):
         try:
-            result = subprocess.check_output(
-                ["virsh", "-q", "-c", "qemu:///session", "domstate", DOMAIN],
-                stderr=subprocess.DEVNULL, text=True, timeout=2,
-                env={**os.environ, "LC_ALL": "C"})
-            state = result.strip() or "status unavailable"
+            state = query_domain("domstate") or "status unavailable"
         except (OSError, subprocess.SubprocessError):
             state = "status unavailable"
         if state != self.state:
@@ -168,9 +173,7 @@ class Menu(dbus.service.Object):
         self.pending = None
         if target:
             try:
-                display = subprocess.check_output(
-                    ["virsh", "-q", "-c", "qemu:///session", "vncdisplay", DOMAIN],
-                    text=True, timeout=2, stderr=subprocess.DEVNULL).strip()
+                display = query_domain("vncdisplay")
                 command = [VM_DIR / "fit-vnc-window", target, display]
                 if notify:
                     command.append("--reconnect-remmina")
