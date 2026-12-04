@@ -1,0 +1,10 @@
+[Unit]
+Description=Horizon workstation virtual webcam
+After=graphical-session.target
+[Service]
+ExecStart=%h/.local/share/horizon-blurcam/venv/bin/python %h/.local/share/horizon-blurcam/blurcam-nv12.py
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+[Install]
+WantedBy=default.target

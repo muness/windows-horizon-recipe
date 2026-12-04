@@ -29,6 +29,8 @@ Run one Windows 11 ARM VM per client on an ARM64 Linux KVM host. Cisco Secure Cl
 6. Install the signed ARM64 VirtIO display driver and its Windows resize service. Stage the files from the driver ISO before ejecting it, or use a separate driver ISO later. From an elevated Windows shell, `pnputil /add-driver X:\path\to\ARM64\*.inf /subdirs /install` installs drivers from your staged directory. Verify the GPU in Device Manager and the resize service with `Get-Service vgpusrv`. See the helper build notes below if display changes do not stick.
 7. Install the client-provided **Windows ARM64 Cisco VPN**, **Windows Horizon Client** and **compatible Zoom VDI Universal Plugin for Windows ARM64**. Configure the assigned gateway and broker and enroll MFA through that client. Start Cisco, authenticate, open Horizon, then check Zoom inside the remote desktop under **Settings → Statistics → VDI**. A connected plugin confirms the endpoint and remote Zoom desktop paired. [Zoom’s VDI statistics guide](https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0066789)
 
+For microphone and speaker routing, raw camera setup, BlurCam installation, live source switching and end-to-end tests, see the [audio and camera guide](media/README.md).
+
 ## Daily operation
 
 Start the domain and run `./recipe view`. Remmina opens immediately on the loopback VNC port assigned by libvirt. The helper watches the selected tab for VNC disconnect errors and invokes Reconnect while the domain is running. Change guest resolution with `./recipe resize --size 2560x1600`. This sends a shared VNC desktop-size request. Close Remmina to leave Windows running, or use Windows Shut down. Each command accepts `--profile NAME.local.toml` for additional clients.
