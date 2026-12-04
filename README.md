@@ -74,3 +74,9 @@ Optional guest clipboard support uses the virtio serial driver and a guest clipb
 ## Validation scope
 
 The reference machine exercised cold boot, HDA input and output, webcam capture after hot attachment, live resize and automatic Remmina reconnect. The portable template is derived from its inactive libvirt XML. This repository excludes guest disks, firmware variables, TPM state, keys, client installers and connection details. Supply your own media, MFA, drivers and client-authorized software. A clean Windows installation from this generalized recipe is a separate validation step.
+
+## Contributions and license
+
+Tried another host OS, solved a dock or camera quirk, or wrote a setup script? Issues and pull requests are welcome. Include the host and guest versions and what you tested. [Contribution guide](CONTRIBUTING.md)
+
+Original scripts, templates and documentation are available under the [MIT license](LICENSE). Bundled code and upstream patches retain their [third-party notices](THIRD_PARTY_NOTICES.md).
