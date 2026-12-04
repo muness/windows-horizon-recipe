@@ -39,6 +39,8 @@ Click the tray icon to start or open Windows. Right-click for **Camera and sound
 
 The resolution menu applies presets from 1600×1000 through 3840×1600 to the running desktop. **Fit to window** and automatic reapplication when the viewer opens use Hyprland window geometry. Other desktops can apply the presets while Windows is running. Resolution changes require the guest resize driver.
 
+For pixel-matched ultrawide sizing and Windows virtual-desktop shortcuts, see the [viewer guide](VIEWER.md).
+
 ## Daily operation
 
 Run `./recipe open` to start or focus the domain. For a missing saved webcam or pinned audio endpoint, it starts with temporary device settings and preserves the saved choices. Use `./recipe view` to open another viewer on an already running domain. Remmina opens immediately on the loopback VNC port assigned by libvirt. The helper watches the selected tab for VNC disconnect errors and invokes Reconnect while the domain is running. Change guest resolution with `./recipe resize --size 2560x1600`. This sends a shared VNC desktop-size request. Close Remmina to leave Windows running, or use Windows Shut down. Each command accepts `--profile NAME.local.toml` for additional clients.
