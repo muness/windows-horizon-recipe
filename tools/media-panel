@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Select workstation hardware and change the host BlurCam feed."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import xml.etree.ElementTree as ET
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
+from workstation_controls import Audio, Display
 
 Q = "{http://libvirt.org/schemas/domain/qemu/1.0}"
 ET.register_namespace("qemu", Q[1:-1])
@@ -72,11 +74,35 @@ def main(profile):
     cfg = tomllib.loads(profile.read_text())
     domain = cfg["domain"]
     saved = Path(cfg["directory"]).expanduser() / "tray-media.json"
-    if saved.exists():
-        cfg.update(json.loads(saved.read_text()))
-    win = Gtk.Window(title=domain + " · Camera and sound")
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7, margin=14)
-    win.add(box)
+    def devices(inactive):
+        args = ["dumpxml", domain] + (["--inactive"] if inactive else [])
+        root = ET.fromstring(run(*VIRSH, *args))
+        if root.findtext("uuid") != (saved.parent / "domain.uuid").read_text().strip():
+            raise ValueError("VM identity does not match the profile")
+        values = [a.get("value", "") for a in root.findall(f"./{Q}commandline/{Q}arg")]
+        settings = {"camera": "", "input": "", "output": ""}
+        for flag, value in zip(values, values[1:]):
+            fields = value.replace(",,", "\0").split(",")
+            opts = dict(f.replace("\0", ",").split("=", 1) for f in fields if "=" in f)
+            if flag == "-audiodev" and opts.get("id") == "winaudio":
+                settings.update(input=opts.get("in.name", ""), output=opts.get("out.name", ""))
+            if flag == "-videodev" and opts.get("id") == "cam":
+                settings["camera"] = opts.get("device", "")
+        return settings
+
+    stored = devices(True)
+    running = run(*VIRSH, "domid", domain).strip().isdigit()
+    active = devices(False)["camera"] if running else None
+    win = Gtk.Window(title=domain + " · Workstation controls")
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+    win.add(outer)
+    tabs = Gtk.Notebook()
+    outer.add(tabs)
+    def page(title):
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7, margin=12)
+        tabs.append_page(panel, Gtk.Label(label=title))
+        return panel
+    box = page("Audio")
     def choice(label, options, selected):
         box.add(Gtk.Label(label=label, xalign=0))
         widget = Gtk.ComboBoxText()
@@ -88,14 +114,25 @@ def main(profile):
         box.add(widget)
         return widget
 
+    def update(*_):
+        if not ready:
+            return
+        picks = selected_settings()
+        save.set_sensitive(picks != stored)
+        restart_button.set_sensitive(running and picks["camera"] != active)
+
+    ready = False
+    audio = Audio(box, domain, {k: stored[k] for k in ("input", "output")}, update)
+    box = page("Camera")
     cams = cameras()
-    picks = {"camera": choice("Guest camera", {"": "Off", **cams}, cfg.get("camera", ""))}
-    for key, role, kind in [("input", "Microphone", "sources"), ("output", "Speakers", "sinks")]:
-        nodes = json.loads(run("pactl", "-f", "json", "list", kind))
-        picks[key] = choice(role, {"": "Host default", **{n["name"]: n["description"] for n in nodes
-                            if not n["name"].endswith(".monitor")}}, cfg.get(key, ""))
+    camera = choice("Guest camera · changes take effect at next start", {"": "Off", **cams}, stored["camera"])
+    box.add(Gtk.Label(label="Current: " + (cams.get(active, active or "Off") if running else "VM stopped"), xalign=0))
+    camera.connect("changed", update)
+    def selected_settings():
+        return {"camera": camera.get_active_id(), **audio.picks()}
+
     def save_devices():
-        settings = {k: w.get_active_id() for k, w in picks.items()}
+        settings = selected_settings()
         root = ET.fromstring(run(*VIRSH, "dumpxml", "--inactive", domain))
         if root.findtext("uuid") != (saved.parent / "domain.uuid").read_text().strip():
             raise ValueError("VM identity does not match the profile")
@@ -105,7 +142,10 @@ def main(profile):
             f.flush()
             run(*VIRSH, "define", "--validate", f.name)
         write(saved, json.dumps(settings) + "\n")
-        return "Saved for the next cold start."
+        stored.update(settings)
+        audio.saved.update(audio.picks())
+        audio.refresh()
+        return "Saved for the next VM start."
 
     status = Gtk.Label(xalign=0, wrap=True)
     def button(label, callback):
@@ -117,7 +157,9 @@ def main(profile):
                 status.set_text(str(exc))
         widget.connect("clicked", click)
         box.add(widget)
-    button("Save VM devices", save_devices)
+        return widget
+    box = outer
+    save = button("Save device choices for next start", save_devices)
 
     def refresh():
         os.execl(sys.executable, sys.executable, __file__, str(profile))
@@ -134,7 +176,8 @@ def main(profile):
         save_devices()
         subprocess.Popen([str(Path(__file__).with_name("restart-workstation")), str(profile), domain])
         return "Requested a graceful Windows restart."
-    button("Save and restart Windows…", restart)
+    box = tabs.get_nth_page(1)
+    restart_button = button("Save and restart to change guest camera…", restart)
     folder = Path.home() / ".config/blurcam"
     sourcefile = folder / "source"
     config = folder / "config.json"
@@ -177,7 +220,12 @@ def main(profile):
                           "-f", "v4l2", "-i", device])
         return "Close the local preview when finished."
     button("Preview host BlurCam", preview)
-    box.add(status)
+    box = page("Display")
+    bus = "org.kde.StatusNotifierItem.client_" + hashlib.sha256(domain.encode()).hexdigest()[:16]
+    Display(box, domain, Path(__file__).with_name("fit-vnc-window"), bus, saved.parent / "tray-resolution")
+    outer.add(status)
+    ready = True
+    update()
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
     Gtk.main()

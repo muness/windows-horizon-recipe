@@ -33,9 +33,17 @@ For microphone and speaker routing, raw camera setup, BlurCam installation, live
 
 ## Tray applet
 
-After preparing and defining the VM, run `./recipe tray --profile profile.toml` from your graphical session. The tray needs a StatusNotifier host, system Python with dbus-python, PyGObject and GTK 3, plus `pactl` (PipeWire-Pulse), `udevadm`, `v4l2-ctl` and `notify-send`. Run `./recipe install-desktop --profile profile.toml` to install the per-client application launcher and start the tray on future desktop logins. Only clicking the launcher or selecting Open starts Windows. Keep the checkout and profile at their installed paths. Use one instance per domain.
+After preparing and defining the VM, run `./recipe tray --profile profile.toml` from your graphical session. The tray needs a StatusNotifier host, system Python with dbus-python, PyGObject and GTK 3, plus `pw-dump` (PipeWire), `pactl` (PipeWire-Pulse), `udevadm`, `v4l2-ctl` and `notify-send`. Run `./recipe install-desktop --profile profile.toml` to install the per-client application launcher and start the tray on future desktop logins. Only clicking the launcher or selecting Open starts Windows. Keep the checkout and profile at their installed paths. Use one instance per domain.
 
-Click the tray icon to start or open Windows. Right-click for **Camera and sound** and **Resolution**. The device panel saves the guest webcam, microphone and speakers to the selected VM’s inactive definition. Those choices take effect at its next cold start and override profile defaults on future renders via `tray-media.json` in the VM directory. BlurCam’s physical input, background blur and supported BRIO zoom apply live to the shared host feed. For live audio routing, use the Playback and Recording instructions in the media guide.
+Click the tray icon to start or open Windows. Right-click **Camera, sound and display** to open the panel.
+
+| Tab | What you can change |
+| --- | --- |
+| **Audio** | **Current** shows the host microphone and speakers the VM is actually using. **Saved** shows the choices for its next start. Select a different route and click **Apply Audio Now** to switch during a session. Click **Save device choices for next start** if you also want it to persist. |
+| **Camera** | BlurCam input, blur and supported BRIO zoom apply live. Changing which camera Windows sees takes effect on the next VM start. The panel offers a graceful restart when the selected guest camera differs from the attached one. |
+| **Display** | Compare the current VM resolution in pixels with the saved tray mode. Choose a preset or **Fit to window**, then **Apply Display Mode**. The tray saves the mode and handles live resizing and viewer reconnection. You can also use the tray’s **Resolution** menu. |
+
+Saved audio and guest camera choices are written to the inactive VM definition and to `tray-media.json` in the VM directory for future renders.
 
 The resolution menu applies presets from 1600×1000 through 3840×1600 to the running desktop. **Fit to window** and automatic reapplication when the viewer opens use Hyprland window geometry. Other desktops can apply the presets while Windows is running. Resolution changes require the guest resize driver.
 

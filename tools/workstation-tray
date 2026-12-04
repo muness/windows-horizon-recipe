@@ -31,13 +31,14 @@ RESOLUTIONS = {
     7: ("1920×1200", "1920x1200"),
     5: ("2560×1600", "2560x1600"),
     9: ("2880×1200 (ultrawide)", "2880x1200"),
+    11: ("3808×1524 (padded ultrawide)", "3808x1524"),
     10: ("3840×1600 (native ultrawide)", "3840x1600"),
     8: ("Fit to window", "fit"),
 }
 ACTIONS = {
     1: ("Open " + DOMAIN, [str(RECIPE), "open", "--profile", str(PROFILE)]),
     3: ("Virtual machine settings", ["virt-manager", "--connect", "qemu:///session", "--show-domain-editor", DOMAIN]),
-    2: ("Camera and sound", [str(TOOLS / "media-panel"), str(PROFILE)]),
+    2: ("Camera, sound and display", [str(TOOLS / "media-panel"), str(PROFILE)]),
 }
 
 

@@ -41,6 +41,8 @@ def fit(port, size, retry, *, probe_only=False):
         conn.sendall(b"\x01")  # Share the desktop with the existing viewer.
         header = incoming.read(24)
         width, height = struct.unpack_from("!HH", header)
+        if size is None:
+            return f"{width}x{height}"
         if (width, height) == size:
             return True
         if probe_only:
@@ -90,6 +92,15 @@ def main(target, display, *options):
     # Older tray versions pass this flag. The viewer now handles recovery separately.
     if options not in ((), ("--reconnect-remmina",)):
         return 1
+    if target == "--current":
+        try:
+            size = fit(port, None, retry=False)
+        except (OSError, struct.error):
+            return 1
+        if not size:
+            return 1
+        print(size)
+        return 0
     return resize(target, port)
 
 
