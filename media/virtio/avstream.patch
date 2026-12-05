@@ -1,0 +1,153 @@
+--- a/avshws.h
++++ b/avshws.h
+@@ -88,7 +88,7 @@
+ //
+ // The number of ranges supported on the capture pin.
+ //
+-#define CAPTURE_PIN_DATA_RANGE_COUNT 2
++#define CAPTURE_PIN_DATA_RANGE_COUNT 1
+ 
+ //
+ // CAPTURE_FILTER_PIN_COUNT:
+--- a/capture.cpp
++++ b/capture.cpp
+@@ -41,10 +41,10 @@
+ #pragma code_seg("PAGE")
+ #endif // ALLOC_PRAGMA
+ 
+-#define DMAX_X 320
+-#define DMAX_Y 240
+-#define D_X 320
+-#define D_Y 240
++#define DMAX_X 640
++#define DMAX_Y 480
++#define D_X 640
++#define D_Y 480
+ 
+ CCapturePin::
+ CCapturePin (
+@@ -1660,6 +1660,5 @@
+ const 
+ PKSDATARANGE 
+ CapturePinDataRanges [CAPTURE_PIN_DATA_RANGE_COUNT] = {
+-    (PKSDATARANGE) &FormatYUY2_Capture,
+-    (PKSDATARANGE) &FormatRGB24Bpp_Capture
++    (PKSDATARANGE) &FormatYUY2_Capture
+     };
+--- a/device.cpp
++++ b/device.cpp
+@@ -242,6 +242,7 @@
+ /*************************************************/
+ 
+ 
++extern "C" NTSTATUS ProbeMediaConfig(PDEVICE_OBJECT,PDEVICE_OBJECT,PCM_RESOURCE_LIST,PCM_RESOURCE_LIST);
+ NTSTATUS
+ CCaptureDevice::
+ PnpStart (
+@@ -284,6 +285,9 @@
+     NTSTATUS Status = STATUS_SUCCESS;
+ 
+     if (!m_Device -> Started) {
++        Status = ProbeMediaConfig(m_Device->NextDeviceObject, m_Device->PhysicalDeviceObject,
++                                  UntranslatedResourceList, TranslatedResourceList);
++        if (!NT_SUCCESS(Status)) return Status;
+         // Create the Filter for the device
+         KsAcquireDevice(m_Device);
+         Status = KsCreateFilterFactory( m_Device->FunctionalDeviceObject,
+--- a/hwsim.cpp
++++ b/hwsim.cpp
+@@ -23,6 +23,9 @@
+ **************************************************************************/
+ 
+ #include "avshws.h"
++extern "C" bool StartLiveCamera();
++extern "C" void StopLiveCamera();
++extern "C" bool CopyLiveCamera(PUCHAR,ULONG);
+ 
+ 
+ /*************************************************/
+@@ -233,6 +236,11 @@
+     //
+     // If everything is ok, start issuing interrupts.
+     //
++    if (NT_SUCCESS(Status) && !StartLiveCamera()) {
++        ExFreePool(m_SynthesisBuffer);
++        m_SynthesisBuffer=NULL;
++        return STATUS_DEVICE_NOT_READY;
++    }
+     if (NT_SUCCESS (Status)) {
+ 
+         //
+@@ -410,6 +418,7 @@
+     // The image synthesizer may still be around.  Just for safety's
+     // sake, NULL out the image synthesis buffer and toast it.
+     //
++    StopLiveCamera();
+     m_ImageSynth -> SetBuffer (NULL);
+ 
+     if (m_SynthesisBuffer) {
+@@ -747,52 +756,7 @@
+         // Generate a "time stamp" just to overlay it onto the capture image.
+         // It makes it more exciting than bars that do nothing.
+         //
+-        LONGLONG PtsRel = ((m_InterruptTime + 1) * m_TimePerFrame);
+-    
+-        ULONG Min = (ULONG)(PtsRel / 600000000);
+-        ULONG RemMin = (ULONG)(PtsRel % 600000000);
+-        ULONG Sec = (ULONG)(RemMin / 10000000);
+-        ULONG RemSec = (ULONG)(RemMin % 10000000);
+-        ULONG Hund = (ULONG)(RemSec / 100000);
+-    
+-        //
+-        // Synthesize a buffer in scratch space.
+-        //
+-        m_ImageSynth -> SynthesizeBars ();
+-    
+-        CHAR Text [256];
+-        Text[0] = '\0';
+-        (void) RtlStringCbPrintfA(Text, sizeof(Text), "%ld:%02ld.%02ld", Min, Sec, Hund);
+-    
+-        //
+-        // Overlay a clock onto the scratch space image.
+-        //
+-        m_ImageSynth -> OverlayText (
+-            POSITION_CENTER,
+-            (m_Height - 28),
+-            1,
+-            Text,
+-            BLACK,	
+-            WHITE
+-            );
+-    
+-        //
+-        // Overlay a counter of skipped frames onto the scratch image.
+-        //
+-        (void) RtlStringCbPrintfA(Text, sizeof(Text), "Skipped: %ld", m_NumFramesSkipped);
+-        m_ImageSynth -> OverlayText (
+-            10,
+-            10,
+-            1,
+-            Text,
+-            TRANSPARENT,
+-            BLUE
+-            );
+-
+-        //
+-        // Fill scatter gather buffers
+-        //
+-        if (!NT_SUCCESS (FillScatterGatherBuffers ())) {
++        if (!CopyLiveCamera(m_SynthesisBuffer,m_ImageSize) || !NT_SUCCESS (FillScatterGatherBuffers ())) {
+             InterlockedIncrement (PLONG (&m_NumFramesSkipped));
+         }
+ 
+--- a/purecall.c
++++ b/purecall.c
+@@ -41,7 +41,7 @@
+ #pragma warning (disable : 4100 4131)
+ int __cdecl 
+ _purecall (
+-    VOID
++    void
+     ) 
+ 
+ {

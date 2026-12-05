@@ -49,6 +49,8 @@ def update_devices(root, settings):
         if settings[key]:
             fields.append(field + "=" + settings[key].replace(",", ",,"))
     audio.set("value", ",".join(fields))
+    if any(a.get("value", "").startswith("vhost-user-media-pci,") for a in args):
+        return
     for flag, arg in zip(args, args[1:]):
         if ((flag.get("value") == "-videodev" and "id=cam" in arg.get("value").split(",")) or
             (flag.get("value") == "-device" and "id=windows-camera" in arg.get("value").split(","))):
@@ -126,7 +128,12 @@ def main(profile):
     box = page("Camera")
     cams = cameras()
     camera = choice("Guest camera · changes take effect at next start", {"": "Off", **cams}, stored["camera"])
-    box.add(Gtk.Label(label="Current: " + (cams.get(active, active or "Off") if running else "VM stopped"), xalign=0))
+    box.add(Gtk.Label(label="Current: " + (("FaceTime HD via VirtIO" if cfg.get("virtio_camera_socket") else cams.get(active, active or "Off")) if running else "VM stopped"), xalign=0))
+    if cfg.get("virtio_camera_socket"):
+        camera.remove_all()
+        camera.append("", "FaceTime HD via VirtIO")
+        camera.set_active(0)
+        camera.set_sensitive(False)
     camera.connect("changed", update)
     def selected_settings():
         return {"camera": camera.get_active_id(), **audio.picks()}

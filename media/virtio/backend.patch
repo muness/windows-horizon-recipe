@@ -1,0 +1,160 @@
+--- a/src/devices/simple_device.rs
++++ b/src/devices/simple_device.rs
+@@ -8,7 +8,16 @@
+ //! that generates a RGB pattern on the buffers queued by the guest.
+ 
+ use std::collections::VecDeque;
+-use std::io::BufWriter;
++use std::io::Read;
++use std::process::{Child, Command, Stdio};
++
++struct CameraProcess(Child);
++impl Drop for CameraProcess {
++    fn drop(&mut self) {
++        let _ = self.0.kill();
++        let _ = self.0.wait();
++    }
++}
+ use std::io::Result as IoResult;
+ use std::io::Seek;
+ use std::io::SeekFrom;
+@@ -110,6 +119,7 @@
+     id: u32,
+     /// Current iteration of the pattern generation cycle.
+     iteration: u64,
++    camera: Option<CameraProcess>,
+     /// Buffers currently allocated for this session.
+     buffers: Vec<Buffer>,
+     /// FIFO of queued buffers awaiting processing.
+@@ -140,21 +150,15 @@
+                 .as_file()
+                 .seek(SeekFrom::Start(0))
+                 .map_err(|_| libc::EIO)?;
+-            let mut writer = BufWriter::new(buffer.fd.as_file());
+-            let y = (sequence % 256) as u8;
+-            let u = ((sequence + 64) % 256) as u8;
+-            let v = ((sequence + 128) % 256) as u8;
+-
+-            for _ in 0..(WIDTH * HEIGHT) {
+-                writer.write_all(&[y]).map_err(|_| libc::EIO)?;
++            let mut image = vec![0; BUFFER_SIZE as usize];
++            let camera = self.camera.as_mut().ok_or(libc::ENODEV)?;
++            camera.0.stdout.as_mut().ok_or(libc::EIO)?
++                .read_exact(&mut image).map_err(|_| libc::EIO)?;
++            buffer.fd.as_file().write_all(&image).map_err(|_| libc::EIO)?;
++            if sequence % 5 == 0 {
++                let hash = image.iter().fold(2166136261u32, |h,b| (h ^ (*b as u32)).wrapping_mul(16777619));
++                eprintln!("camera frame {sequence} {hash:08x}");
+             }
+-            for _ in 0..(WIDTH * HEIGHT / 4) {
+-                writer.write_all(&[u]).map_err(|_| libc::EIO)?;
+-            }
+-            for _ in 0..(WIDTH * HEIGHT / 4) {
+-                writer.write_all(&[v]).map_err(|_| libc::EIO)?;
+-            }
+-            drop(writer);
+ 
+             *buffer.v4l2_buffer.get_first_plane_mut().bytesused = BUFFER_SIZE;
+             buffer.set_state(BufferState::Outgoing { sequence });
+@@ -219,6 +223,7 @@
+         Ok(SimpleCaptureDeviceSession {
+             id: session_id,
+             iteration: 0,
++            camera: None,
+             buffers: Default::default(),
+             queued_buffers: Default::default(),
+             streaming: false,
+@@ -279,11 +284,11 @@
+     }
+ }
+ 
+-const PIXELFORMAT: u32 = PixelFormat::from_fourcc(b"YU12").to_u32();
++const PIXELFORMAT: u32 = PixelFormat::from_fourcc(b"YUYV").to_u32();
+ const WIDTH: u32 = 640;
+ const HEIGHT: u32 = 480;
+ const FRAME_RATE: u32 = 30;
+-const BUFFER_SIZE: u32 = WIDTH * HEIGHT * 3 / 2;
++const BUFFER_SIZE: u32 = WIDTH * HEIGHT * 2;
+ 
+ const INPUTS: [bindings::v4l2_input; 1] = [bindings::v4l2_input {
+     index: 0,
+@@ -308,28 +313,14 @@
+         pixelformat: PIXELFORMAT,
+         field: bindings::v4l2_field_V4L2_FIELD_NONE,
+         colorspace: bindings::v4l2_colorspace_V4L2_COLORSPACE_SRGB,
+-        num_planes: 3,
++        num_planes: 1,
+         plane_fmt: [
+             bindings::v4l2_plane_pix_format {
+-                sizeimage: WIDTH * HEIGHT,
+-                bytesperline: WIDTH,
++                sizeimage: BUFFER_SIZE,
++                bytesperline: WIDTH * 2,
+                 ..Default::default()
+-            },
+-            bindings::v4l2_plane_pix_format {
+-                sizeimage: WIDTH * HEIGHT / 4,
+-                bytesperline: WIDTH / 2,
+-                ..Default::default()
+-            },
+-            bindings::v4l2_plane_pix_format {
+-                sizeimage: WIDTH * HEIGHT / 4,
+-                bytesperline: WIDTH / 2,
+-                ..Default::default()
+-            },
+-            Default::default(),
+-            Default::default(),
+-            Default::default(),
+-            Default::default(),
+-            Default::default(),
++            }, Default::default(), Default::default(), Default::default(),
++            Default::default(), Default::default(), Default::default(), Default::default(),
+         ],
+         ..Default::default()
+     };
+@@ -484,9 +475,13 @@
+             self.mmap_manager.unregister_buffer(buffer.offset);
+         }
+ 
++        // The VMM maps whole host pages even for a partial final image page.
++        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
++        if page <= 0 { return Err(libc::EINVAL); }
++        let mapped_size = (BUFFER_SIZE as u64).div_ceil(page as u64) * page as u64;
+         session.buffers = (0..count)
+             .map(|i| {
+-                MemFdBuffer::new(BUFFER_SIZE as u64)
++                MemFdBuffer::new(mapped_size)
+                     .map_err(|e| {
+                         log::error!("failed to allocate MMAP buffers: {:#}", e);
+                         libc::ENOMEM
+@@ -494,7 +489,7 @@
+                     .and_then(|fd| {
+                         let offset = self
+                             .mmap_manager
+-                            .register_buffer(None, BUFFER_SIZE)
++                            .register_buffer(None, mapped_size as u32)
+                             .map_err(|_| libc::EINVAL)?;
+ 
+                         let mut v4l2_buffer = V4l2Buffer::new(queue, i, MemoryType::Mmap);
+@@ -582,6 +577,13 @@
+         if queue != QueueType::VideoCaptureMplane || session.buffers.is_empty() {
+             return Err(libc::EINVAL);
+         }
++        let path = std::env::var("FACETIME_NODE").map_err(|_| libc::ENODEV)?;
++        let camera = Command::new("/usr/bin/ffmpeg").args([
++            "-nostdin", "-loglevel", "error", "-f", "v4l2", "-input_format", "nv12",
++            "-video_size", "640x480", "-framerate", "30", "-i", &path,
++            "-pix_fmt", "yuyv422", "-f", "rawvideo", "pipe:1"])
++            .stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_| libc::EIO)?;
++        session.camera = Some(CameraProcess(camera));
+         session.streaming = true;
+ 
+         session.process_queued_buffers(&mut self.evt_queue)?;
+@@ -593,6 +595,7 @@
+         if queue != QueueType::VideoCaptureMplane {
+             return Err(libc::EINVAL);
+         }
++        session.camera = None;
+         session.streaming = false;
+         session.queued_buffers.clear();
+         for buffer in session.buffers.iter_mut() {

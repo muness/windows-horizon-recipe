@@ -66,7 +66,9 @@ bcdedit /set '{fwbootmgr}' timeout 0
 
 **Sound.** HDA duplex provides Windows Speakers and Line In. Pick Linux PipeWire nodes in the profile if you need a fixed microphone or sink. Verify a Windows test sound and a microphone recording before testing a remote call. Moving to another dock can change node names.
 
-**Camera.** To build the camera-enabled QEMU for this guest, clone `https://github.com/steelbrain/qemu-reims-vgpu`, check out `d9f7889ea4c3615377a4c4d36d79a43dcc5cfa29`, and apply `patches/camera/qemu-usb-video.patch` from this repo. In an empty build directory inside that checkout run:
+**Native VirtIO camera.** An ARM64 Windows driver can carry a 640×480 FaceTime HD feed through to Horizon and Zoom. The optional route uses a socket-activated Rust backend and a QEMU build with the VirtIO media frontend. [Build, install, verify and roll back](media/virtio/README.md).
+
+**USB camera.** To build the camera-enabled QEMU for this guest, clone `https://github.com/steelbrain/qemu-reims-vgpu`, check out `d9f7889ea4c3615377a4c4d36d79a43dcc5cfa29`, and apply `patches/camera/qemu-usb-video.patch` from this repo. In an empty build directory inside that checkout run:
 
 ```sh
 ../configure --target-list=aarch64-softmmu --enable-kvm --disable-pvg --enable-gnutls --enable-vnc --disable-docs --disable-werror

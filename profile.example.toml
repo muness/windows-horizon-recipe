@@ -13,6 +13,8 @@ output = ""
 pipewire_client_config = ""
 # Set to a V4L2 capture device only with the usb-video capable QEMU build.
 camera = ""
+# Optional native ARM64 camera. See media/virtio/README.md.
+virtio_camera_socket = ""
 
 # Optional read-only disc for guest setup scripts and approved installers.
 tools_iso = ""

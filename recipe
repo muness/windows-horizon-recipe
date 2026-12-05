@@ -59,6 +59,19 @@ def render(cfg, install):
             else:
                 cmd.remove(flag)
                 cmd.remove(arg)
+    if cfg.get('virtio_camera_socket'):
+        if cfg.get('camera'):
+            raise ValueError('Choose one guest camera transport in the profile')
+        backing = ET.Element('memoryBacking')
+        root.insert(list(root).index(root.find('currentMemory')) + 1, backing)
+        ET.SubElement(backing, 'source', type='memfd')
+        ET.SubElement(backing, 'access', mode='shared')
+        socket = os.path.expandvars(cfg['virtio_camera_socket'])
+        if not os.path.isabs(socket):
+            raise ValueError('virtio_camera_socket must expand to an absolute path')
+        for value in ['-chardev', 'socket,id=winmedia,path=' + option(socket), '-device',
+                      'vhost-user-media-pci,chardev=winmedia,bus=pcie.0,addr=0x17']:
+            ET.SubElement(cmd, Q + 'arg', value=value)
     if install:
         images = ['windows_iso', 'drivers_iso']
         if cfg.get('tools_iso'):
@@ -147,7 +160,9 @@ def main():
         saved = directory / 'tray-media.json'
         if saved.exists():
             prefs = json.loads(saved.read_text())
-            cfg.update({key: prefs[key] for key in ('camera', 'input', 'output')})
+            cfg.update({key: prefs[key] for key in ('input', 'output')})
+            if not cfg.get('virtio_camera_socket'):
+                cfg['camera'] = prefs['camera']
         print(render(cfg, a.install_media))
         return
     display = subprocess.check_output([*VIRSH, 'vncdisplay', domain], text=True).strip()
