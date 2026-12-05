@@ -30,6 +30,12 @@ ExecStart=%h/.local/bin/vhost-device-media --socket-fd 3 --backend simple-captur
 
 5. Run `systemctl --user daemon-reload` and `systemctl --user enable --now work-camera.socket`. Set `virtio_camera_socket = "$XDG_RUNTIME_DIR/work-camera.sock"` and `camera = ""` in the profile. The renderer adds shared memfd RAM, the socket chardev, and one PCI camera. Save the current inactive XML before applying the newly rendered definition to a powered-off guest. On an existing customized VM, merge just those camera and memory elements and keep its existing firmware, disk, display, and audio arguments. The socket is ready before QEMU connects and a new backend can start on the next boot.
 
+## Sending BlurCam through the same Windows camera
+
+The optional `blur-producer.py` runs the host BlurCam segmentation model and writes 640×480 YUY2 frames directly to the backend. Windows keeps the same camera name. This path needs no loopback device. Install the bundled BlurCam Python package and its dependencies (including OpenCV with `COLOR_BGR2YUV_YUY2`) and cache its segmentation model with `python -c 'from linuxcam.models import get_model_path; get_model_path()'` using that environment.
+
+Set `VIRTIO_CAMERA_PRODUCER` in the backend service to an executable wrapper that runs the BlurCam environment's Python with the absolute path to `blur-producer.py`. Set `CAMERA_SOURCE_CONFIG` to the absolute path of a JSON file with a `blur_camera` key containing the physical camera's sysfs name, or `off` for black frames. The producer reads blur strength from `~/.config/blurcam/config.json` (for example `{"blur":151,"threshold":0.5}`). A strength of 1 disables blur. Input and blur changes apply during capture. A missing source produces black frames. Backend binary and service changes take effect on the next cold start. To verify, run the guest frame checker and open a guest preview; toggle blur against a detailed background.
+
 ## Windows driver
 
 Build in an empty directory on Linux with Python 3, patch, clang-cl and lld-link. Obtain the following Microsoft NuGet packages at version `10.0.26100.6584` and extract each under the kits directory using its lowercase package ID as its subdirectory name.

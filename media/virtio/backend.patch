@@ -136,21 +136,28 @@
                              .map_err(|_| libc::EINVAL)?;
  
                          let mut v4l2_buffer = V4l2Buffer::new(queue, i, MemoryType::Mmap);
-@@ -582,6 +577,13 @@
+@@ -582,6 +577,20 @@
          if queue != QueueType::VideoCaptureMplane || session.buffers.is_empty() {
              return Err(libc::EINVAL);
          }
-+        let path = std::env::var("FACETIME_NODE").map_err(|_| libc::ENODEV)?;
-+        let camera = Command::new("/usr/bin/ffmpeg").args([
-+            "-nostdin", "-loglevel", "error", "-f", "v4l2", "-input_format", "nv12",
-+            "-video_size", "640x480", "-framerate", "30", "-i", &path,
-+            "-pix_fmt", "yuyv422", "-f", "rawvideo", "pipe:1"])
++        let mut producer = if let Some(program) = std::env::var_os("VIRTIO_CAMERA_PRODUCER") {
++            Command::new(program)
++        } else {
++            let path = std::env::var("FACETIME_NODE").map_err(|_| libc::ENODEV)?;
++            let mut ffmpeg = Command::new("/usr/bin/ffmpeg");
++            ffmpeg.args([
++                "-nostdin", "-loglevel", "error", "-f", "v4l2", "-input_format", "nv12",
++                "-video_size", "640x480", "-framerate", "30", "-i", &path,
++                "-pix_fmt", "yuyv422", "-f", "rawvideo", "pipe:1"]);
++            ffmpeg
++        };
++        let camera = producer
 +            .stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_| libc::EIO)?;
 +        session.camera = Some(CameraProcess(camera));
          session.streaming = true;
  
          session.process_queued_buffers(&mut self.evt_queue)?;
-@@ -593,6 +595,7 @@
+@@ -593,6 +602,7 @@
          if queue != QueueType::VideoCaptureMplane {
              return Err(libc::EINVAL);
          }
