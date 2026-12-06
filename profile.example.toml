@@ -5,6 +5,9 @@ machine = "virt-11.1"
 # Set true for the basic firmware display if Windows Setup stalls at UEFI.
 # Keep it on for subsequent boots; see REPRODUCTION.md before switching back.
 ramfb = false
+# Optional: with ramfb = true and the signed VirtIO display driver staged,
+# expose a second Windows display via a private socket (requires a cold boot).
+# secondary_display = "2240x1400"
 firmware = "/usr/share/edk2/aarch64/QEMU_EFI.fd"
 vars_template = "/usr/share/edk2/aarch64/QEMU_VARS.fd"
 # For protected Secure Boot, use a matching qemuvars ROM and Microsoft-enrolled

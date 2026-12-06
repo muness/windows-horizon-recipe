@@ -9,7 +9,7 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
 DOMAIN = sys.argv[1]
-TITLE = DOMAIN
+TITLES = {DOMAIN, DOMAIN + " (boot console)"}
 last_retry = 0
 attempts = 0
 
@@ -26,7 +26,7 @@ def failed_viewer():
         if not app or app.get_name() != "org.remmina.Remmina":
             continue
         for window in app:
-            if window.get_name() != TITLE:
+            if window.get_name() not in TITLES:
                 continue
             nodes = list(descendants(window))
             for tab in nodes:

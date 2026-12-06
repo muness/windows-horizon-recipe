@@ -10,6 +10,7 @@ import uuid
 import tempfile
 import tomllib
 import xml.etree.ElementTree as ET
+from tools.display_socket import gpu_socket
 
 ROOT = Path(__file__).resolve().parent
 NS = 'http://libvirt.org/schemas/domain/qemu/1.0'
@@ -49,6 +50,18 @@ def render(cfg, install):
         # The video0 resolution overrides are VirtIO GPU properties.
         root.remove(root.find(Q + 'override'))
     cmd = root.find(Q + 'commandline')
+    if cfg.get('secondary_display'):
+        size = re.fullmatch(r'(\d+)x(\d+)', cfg['secondary_display'])
+        if not cfg.get('ramfb') or not size:
+            raise ValueError('secondary_display requires ramfb = true and WIDTHxHEIGHT')
+        video = ET.SubElement(root.find('devices'), 'video')
+        model = ET.SubElement(video, 'model', type='virtio', heads='1')
+        ET.SubElement(model, 'resolution', x=size[1], y=size[2])
+        ET.SubElement(video, 'alias', name='ua-dynamic-gpu')
+        ET.SubElement(video, 'address', type='pci', domain='0', bus='3', slot='0', function='0')
+        socket = option(str(gpu_socket(cfg['domain'])))
+        for value in ('-vnc', f'unix:{socket},id=gpuvnc,display=ua-dynamic-gpu'):
+            ET.SubElement(cmd, Q + 'arg', value=value)
     if cfg.get('protected_uefi_vars'):
         os_node = root.find('os')
         os_node.set('firmware', 'efi')
@@ -108,7 +121,8 @@ def render(cfg, install):
     return ET.tostring(root, encoding='unicode')
 
 
-def install_desktop(domain, profile):
+def install_desktop(cfg, profile):
+    domain = cfg['domain']
     def quoted(arg):
         # Desktop Entry Exec has its own quoting and percent field codes.
         value = str(arg).replace('%', '%%')
@@ -116,16 +130,22 @@ def install_desktop(domain, profile):
             value = value.replace(char, '\\' + char)
         return '"' + value.replace('\\', '\\\\') + '"'
 
+    apps = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'applications'
     locations = [
-        (Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'applications', 'open'),
-        (Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'autostart', 'tray')
+        (apps, 'open', 'workstation'),
+        (Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'autostart', 'tray', 'workstation')
     ]
-    for directory, action in locations:
+    if cfg.get('secondary_display'):
+        locations.extend([(apps, 'view-gpu', 'Windows display'), (apps, 'view-boot', 'boot console')])
+    else:
+        for action in ('view-gpu', 'view-boot'):
+            (apps / f'horizon-{domain}-{action}.desktop').unlink(missing_ok=True)
+    for directory, action, label in locations:
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / f'horizon-{domain}-{action}.desktop'
         command = ' '.join(quoted(arg) for arg in (ROOT / 'recipe', action, '--profile', profile))
         with tempfile.NamedTemporaryFile('w', dir=directory, delete=False) as f:
-            f.write(f'[Desktop Entry]\nType=Application\nName={domain} workstation\n'
+            f.write(f'[Desktop Entry]\nType=Application\nName={domain} {label}\n'
                     f'Exec={command}\nIcon=computer\nTerminal=false\nCategories=System;\n')
         os.replace(f.name, target)
         print(target)
@@ -133,7 +153,7 @@ def install_desktop(domain, profile):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['prepare', 'render', 'view', 'resize', 'tray', 'open', 'install-desktop'])
+    parser.add_argument('action', choices=['prepare', 'render', 'view', 'view-gpu', 'view-boot', 'resize', 'tray', 'open', 'install-desktop'])
     parser.add_argument('--profile', default='profile.toml')
     parser.add_argument('--install-media', action='store_true')
     parser.add_argument('--size')
@@ -144,7 +164,7 @@ def main():
         parser.error('Use a simple libvirt domain name')
     directory = Path(path(cfg['directory']))
     if a.action == 'install-desktop':
-        install_desktop(domain, Path(a.profile).resolve())
+        install_desktop(cfg, Path(a.profile).resolve())
         return
     if a.action == 'tray':
         os.execl(str(ROOT / 'tools/workstation-tray'), 'workstation-tray', str(Path(a.profile).resolve()))
@@ -184,29 +204,37 @@ def main():
     match = re.fullmatch(r'127\.0\.0\.1:(\d+)', display)
     if not match:
         parser.error('Expected a loopback VNC display')
+    gpu = gpu_socket(domain) if cfg.get('secondary_display') else None
+    use_gpu = gpu and gpu.is_socket() and a.action != 'view-boot'
+    if a.action == 'view-gpu' and not use_gpu:
+        parser.error('The private secondary GPU socket is not available; use view-boot for the firmware console')
+    if a.action == 'resize' and gpu and not use_gpu:
+        parser.error('The secondary GPU is not running; the firmware framebuffer cannot resize')
     if a.action == 'resize':
         if not a.size or not re.fullmatch(r'\d+x\d+', a.size):
             parser.error('Pass --size WIDTHxHEIGHT')
-        subprocess.run([ROOT / 'tools/fit-vnc-window', a.size, display], check=True)
+        subprocess.run([ROOT / 'tools/fit-vnc-window', a.size, 'unix:' + str(gpu) if use_gpu else display], check=True)
         return
-    if shutil.which('tesseract'):
+    if not cfg.get('ramfb') and shutil.which('tesseract'):
         unit = 'horizon-display-check-' + domain
         if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', unit]).returncode:
             subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--unit', unit,
                             str(ROOT / 'tools/check-display'), domain])
+    title = domain + (' (boot console)' if gpu and not use_gpu else '')
     if a.action == 'open' and shutil.which('hyprctl') and os.getenv('HYPRLAND_INSTANCE_SIGNATURE'):
         try:
             clients = json.loads(subprocess.check_output(['hyprctl', 'clients', '-j'], text=True, timeout=2))
             for window in clients:
-                if window.get('mapped') and window['title'] == domain and window['class'].lower().endswith('remmina'):
+                if window.get('mapped') and window['title'] == title and window['class'].lower().endswith('remmina'):
                     selector = json.dumps('address:' + window['address'])
                     subprocess.run(['hyprctl', 'eval', f'hl.dispatch(hl.dsp.focus({{window={selector}}}))'], check=True)
                     return
         except (ValueError, OSError, subprocess.SubprocessError):
             pass
     runtime = Path(os.environ['XDG_RUNTIME_DIR'])
-    profile = runtime / (domain + '.remmina')
-    profile.write_text(f'[remmina]\nname={domain}\nprotocol=VNC\nserver=127.0.0.1:{5900+int(match[1])}\nscale=1\nscaler_expand=1\nviewmode=4\ndisableencryption=1\nshared=1\n')
+    profile = runtime / (title + '.remmina')
+    server = 'unix://' + str(gpu) if use_gpu else f'127.0.0.1:{5900+int(match[1])}'
+    profile.write_text(f'[remmina]\nname={title}\nprotocol=VNC\nserver={server}\nscale=1\nscaler_expand={0 if use_gpu else 1}\nviewmode=4\ndisableencryption=1\nshared=1\n')
     unit = 'horizon-viewer-reconnect-' + domain
     if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', unit]).returncode:
         subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--unit', unit,

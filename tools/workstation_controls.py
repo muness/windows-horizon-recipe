@@ -7,6 +7,7 @@ import dbus
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
+from display_socket import gpu_socket
 
 ROLES = {"input": ("Microphone", "source", "source-outputs"),
          "output": ("Speakers", "sink", "sink-inputs")}
@@ -187,7 +188,8 @@ class Display:
     def refresh(self, reset=False):
         self.pref = self.saved.read_text().strip() if self.saved.exists() else ""
         try:
-            display = run("virsh", "-c", "qemu:///session", "vncdisplay", self.domain)
+            gpu = gpu_socket(self.domain)
+            display = "unix:" + str(gpu) if gpu.is_socket() else run("virsh", "-c", "qemu:///session", "vncdisplay", self.domain)
             self.current = run(self.helper, "--current", display)
         except ERRORS:
             self.current = ""

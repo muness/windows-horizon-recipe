@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class TrayLifetime(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(sys, 'path', [str(ROOT / 'tools'), str(ROOT), *sys.path]))
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.profile = Path(folder.name) / 'test.toml'

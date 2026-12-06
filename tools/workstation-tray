@@ -12,6 +12,7 @@ import dbus
 import dbus.mainloop.glib
 import dbus.service
 from gi.repository import GLib
+from display_socket import gpu_socket
 
 PROFILE = Path(sys.argv[1]).resolve()
 CONFIG = tomllib.loads(PROFILE.read_text())
@@ -173,7 +174,8 @@ class Menu(dbus.service.Object):
         self.pending = None
         if target:
             try:
-                display = query_domain("vncdisplay")
+                gpu = gpu_socket(DOMAIN) if CONFIG.get("secondary_display") else None
+                display = "unix:" + str(gpu) if gpu else query_domain("vncdisplay")
                 command = [VM_DIR / "fit-vnc-window", target, display]
                 if notify:
                     command.append("--reconnect-remmina")
