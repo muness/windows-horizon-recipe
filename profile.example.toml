@@ -2,8 +2,14 @@ domain = "client-a-work"
 directory = "~/VMs/client-a-work"
 emulator = "/usr/bin/qemu-system-aarch64"
 machine = "virt-11.1"
+# Set true for the basic firmware display if Windows Setup stalls at UEFI.
+# Keep it on for subsequent boots; see REPRODUCTION.md before switching back.
+ramfb = false
 firmware = "/usr/share/edk2/aarch64/QEMU_EFI.fd"
 vars_template = "/usr/share/edk2/aarch64/QEMU_VARS.fd"
+# For protected Secure Boot, use a matching qemuvars ROM and Microsoft-enrolled
+# JSON template instead of the flash pair above; see REPRODUCTION.md.
+protected_uefi_vars = false
 windows_iso = "~/Downloads/Windows11_Arm64.iso"
 drivers_iso = "~/Downloads/virtio-win.iso"
 # Empty uses PipeWire defaults. Set these to node.name from wpctl inspect.
@@ -18,5 +24,7 @@ virtio_camera_socket = ""
 
 # Optional read-only disc for guest setup scripts and approved installers.
 tools_iso = ""
+# Keep driver/setup discs available after installation, but never the Windows ISO.
+keep_support_media = false
 # Optional CPU affinity. Choose IDs from this host's lscpu output.
 cpu_set = ""

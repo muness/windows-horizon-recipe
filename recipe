@@ -42,7 +42,24 @@ def render(cfg, install):
     root.find('os/type').set('machine', cfg['machine'])
     if cfg.get('cpu_set'):
         root.find('vcpu').set('cpuset', cfg['cpu_set'])
+    if cfg.get('ramfb', False):
+        video = root.find('devices/video')
+        video.clear()
+        ET.SubElement(video, 'model', type='ramfb', primary='yes')
+        # The video0 resolution overrides are VirtIO GPU properties.
+        root.remove(root.find(Q + 'override'))
     cmd = root.find(Q + 'commandline')
+    if cfg.get('protected_uefi_vars'):
+        os_node = root.find('os')
+        os_node.set('firmware', 'efi')
+        os_node.remove(os_node.find('nvram'))
+        os_node.find('loader').set('type', 'rom')
+        features = ET.SubElement(os_node, 'firmware')
+        for name in ('secure-boot', 'enrolled-keys'):
+            ET.SubElement(features, 'feature', name=name, enabled='yes')
+        ET.SubElement(os_node, 'varstore', path=str(directory / 'vars.json'), template=path(cfg['vars_template']))
+        for value in ('-global', 'uefi-vars-sysbus.force-secure-boot=on', '-global', 'uefi-vars-sysbus.disable-custom-mode=on'):
+            ET.SubElement(cmd, Q + 'arg', value=value)
     args = cmd.findall(Q + 'arg')
     for flag, arg in zip(args[::2], args[1::2]):
         value = arg.get('value')
@@ -72,17 +89,15 @@ def render(cfg, install):
         for value in ['-chardev', 'socket,id=winmedia,path=' + option(socket), '-device',
                       'vhost-user-media-pci,chardev=winmedia,bus=pcie.0,addr=0x17']:
             ET.SubElement(cmd, Q + 'arg', value=value)
-    if install:
-        images = ['windows_iso', 'drivers_iso']
-        if cfg.get('tools_iso'):
-            images.append('tools_iso')
-        for i, key in enumerate(images):
-            media = option(path(cfg[key]))
-            device = f'usb-storage,drive=cd{i},bus=avusb.0,port={(3, 4, 1)[i]}'
-            if i == 0:
-                device += ',bootindex=0'
-            for v in ['-drive', f'if=none,id=cd{i},file={media},format=raw,media=cdrom,readonly=on', '-device', device]:
-                ET.SubElement(cmd, Q + 'arg', value=v)
+    for i, (key, port) in enumerate((('windows_iso', 3), ('drivers_iso', 4), ('tools_iso', 1))):
+        if not cfg.get(key) or not (install or (i != 0 and cfg.get('keep_support_media'))):
+            continue
+        media = option(path(cfg[key]))
+        device = f'usb-storage,drive=cd{i},bus=avusb.0,port={port}'
+        if key == 'windows_iso':
+            device += ',bootindex=0'
+        for v in ['-drive', f'if=none,id=cd{i},file={media},format=raw,media=cdrom,readonly=on', '-device', device]:
+            ET.SubElement(cmd, Q + 'arg', value=v)
     cmd.find(Q + 'env').set('value', os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'))
     if cfg.get('pipewire_client_config'):
         client_config = Path(path(cfg['pipewire_client_config']))
@@ -153,7 +168,7 @@ def main():
         # Exclusive creation protects existing guests and firmware state.
         directory.mkdir(mode=0o700, parents=True, exist_ok=False)
         (directory / 'domain.uuid').write_text(str(uuid.uuid4()))
-        shutil.copyfile(path(cfg['vars_template']), directory / 'vars.fd')
+        shutil.copyfile(path(cfg['vars_template']), directory / ('vars.json' if cfg.get('protected_uefi_vars') else 'vars.fd'))
         subprocess.run(['qemu-img', 'create', '-f', 'qcow2', directory / 'windows.qcow2', '100G'], check=True)
         return
     if a.action == 'render':
