@@ -11,6 +11,10 @@ The Linux compositor sizes the Remmina window. Remmina displays the local Window
 
 The launcher generates its Remmina profile when opening a viewer. Check the scaling control again after reopening. To inspect the inner VDI, set the Horizon desktop’s **Resolution** to **Automatic** where available. With the desktop focused, toggle Horizon out of fullscreen and back to **Fullscreen – Single Monitor** if it retained the old size. A reconnect to Cisco is unnecessary for a display change. [Omnissa’s Windows display settings](https://docs.omnissa.com/HorizonClient-WindowsGuide-V2603/CustomizetheDisplayResolutionandDisplayScalingforaRemoteDesktoponHorizonWindowsClient)
 
+## Type a short value into the local Windows VM
+
+When ordinary paste is unavailable in a local guest field, Remmina has a **Send clipboard content as keystrokes** action. First test with harmless text in Notepad: select the correct VM tab, focus the field and invoke the action from Remmina’s keyboard menu. Check punctuation against the guest keyboard layout. The action types into whichever field has focus; it is not a secure credential channel. Do not use it to bypass a managed desktop’s clipboard policy.
+
 ## Use virtual desktops inside the remote Windows desktop
 
 On the host keyboard, Super (often Command on a Mac keyboard) serves as the Windows key. Use **Left Ctrl** when Remmina reserves Right Ctrl as its host key.
