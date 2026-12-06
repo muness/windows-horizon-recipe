@@ -68,6 +68,26 @@ bcdedit /set '{fwbootmgr}' timeout 0
 
 **Native VirtIO camera.** An ARM64 Windows driver can carry a 640×480 FaceTime HD feed through to Horizon and Zoom. The optional route uses a socket-activated Rust backend and a QEMU build with the VirtIO media frontend. [Build, install, verify and roll back](media/virtio/README.md).
 
+**USB camera on upstream QEMU 11.2.0-rc3 (Secure Boot guest).** Use USB Video Class so Windows can use its inbox camera driver; this does not need the VirtIO lab driver's test signer. Start with a fresh unpack of the signature-verified upstream `qemu-11.2.0-rc3.tar.xz`, not a running VM's QEMU tree. Install the PipeWire, slirp, OpenGL/virgl, SPICE protocol and camera conversion build dependencies described below. From the root of this recipe:
+
+```sh
+patchfile=$PWD/patches/camera/qemu-usb-video.patch
+cd /path/to/fresh/qemu-11.2.0-rc3
+git apply --exclude=hw/usb/trace-events "$patchfile"
+# Only the final trace context was fork-specific. Reuse its trace declarations unchanged.
+awk '/^diff --git / { trace = ($3 == "a/hw/usb/trace-events") }
+     trace && /^\+usb_video_/ { print substr($0,2) }' "$patchfile" >> hw/usb/trace-events
+mkdir build && cd build
+../configure --target-list=aarch64-softmmu --enable-kvm --enable-slirp --enable-pipewire \
+  --enable-vnc --enable-opengl --enable-virglrenderer --enable-spice-protocol \
+  --enable-vhost-user --disable-docs --disable-werror
+ninja qemu-system-aarch64
+./qemu-system-aarch64 -device help | grep '"usb-video"'
+./qemu-system-aarch64 -machine none -videodev help
+```
+
+Set `emulator` to that binary, clear `virtio_camera_socket` and set `camera` to the FaceTime capture symlink under `/dev/v4l/by-path/` (`platform-384000000.isp-video-index0` on the M2 Max tested here). `v4l2-ctl -d DEVICE --list-formats-ext` reported NV12 at 640×480; QEMU `info usb` enumerated `QEMU USB Video Interface` on port 2 without opening a capture stream. That proves the host wiring, not a Windows or Horizon call. Apply on a cold guest boot, then verify a moving preview in Windows before relying on VDI redirection. No change to the guest's Secure Boot or TPM settings.
+
 **USB camera.** To build the camera-enabled QEMU for this guest, clone `https://github.com/steelbrain/qemu-reims-vgpu`, check out `d9f7889ea4c3615377a4c4d36d79a43dcc5cfa29`, and apply `patches/camera/qemu-usb-video.patch` from this repo. In an empty build directory inside that checkout run:
 
 ```sh
