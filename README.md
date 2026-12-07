@@ -33,15 +33,18 @@ For microphone and speaker routing, raw camera setup, BlurCam installation, live
 
 ## Tray applet
 
-After preparing and defining the VM, run `./recipe tray --profile profile.toml` from your graphical session. The tray needs a StatusNotifier host, system Python with dbus-python, PyGObject and GTK 3, plus `pw-dump` (PipeWire), `pactl` (PipeWire-Pulse), `udevadm`, `v4l2-ctl` and `notify-send`. Run `./recipe install-desktop --profile profile.toml` to install the per-client application launcher and start the tray on future desktop logins. Only clicking the launcher or selecting Open starts Windows. Keep the checkout and profile at their installed paths. Use one instance per domain.
+After preparing and defining the VM, run `./recipe tray --profile profile.toml` from your graphical session. The tray needs a StatusNotifier host, system Python with dbus-python, PyGObject and GTK 3, plus `pw-dump` (PipeWire), `pactl` (PipeWire-Pulse), `udevadm`, `v4l2-ctl` and `notify-send`. Run `./recipe install-desktop --profile profile.toml` to install the per-client application launcher and start the tray on future desktop logins. Opening the controls does not start Windows. Keep the checkout and profile at their installed paths. Use one tray per domain.
 
 Click the tray icon to start or open Windows. Right-click **Camera, sound and display** to open the panel.
 
+The power controls show the VM state. **Start** boots without opening a viewer; click the tray icon when you want the desktop. **Shut Down** asks Windows to shut down gracefully. **Restart** shuts Windows down and starts it again, so saved device changes take effect. Neither action forces power off.
+
 | Tab | What you can change |
 | --- | --- |
-| **Audio** | **Current** shows the host microphone and speakers the VM is actually using. **Saved** shows the choices for its next start. Select a different route and click **Apply Audio Now** to switch during a session. Click **Save device choices for next start** if you also want it to persist. |
-| **Camera** | BlurCam input, blur and supported BRIO zoom apply live. Changing which camera Windows sees takes effect on the next VM start. The panel offers a graceful restart when the selected guest camera differs from the attached one. |
+| **Audio** | Compare the live microphone/speaker routes with the saved choices. When Windows is off, host devices are still selectable for the next start. A missing capture stream does not block moving active playback, or vice versa. Use **Apply Audio Now** for live streams; **Save device choices for next start** persists the selection. |
+| **Camera** | BlurCam input, blur and supported BRIO zoom apply live. To change the camera Windows sees, save the device choices and use **Restart**. |
 | **Display** | Compare the current VM resolution in pixels with the saved tray mode. Choose a preset or **Fit to window**, then **Apply Display Mode**. The tray saves the mode and handles live resizing and viewer reconnection. You can also use the tray’s **Resolution** menu. |
+| **Diagnostics** | Inspect host devices, configured guest hardware and observable live routes without opening a camera, recording the microphone, or sending keystrokes. Host-side evidence does not certify media or input inside a remote Horizon session. |
 
 Saved audio and guest camera choices are written to the inactive VM definition and to `tray-media.json` in the VM directory for future renders.
 

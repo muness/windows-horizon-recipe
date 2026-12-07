@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import subprocess
+import uuid
 
 import dbus
 import gi
@@ -22,20 +23,23 @@ def run(*cmd):
 
 
 def vm_pid(domain):
-    uuid = run("virsh", "-c", "qemu:///session", "domuuid", domain)
+    try:
+        uuid_arg = str(uuid.UUID(domain)).encode()
+    except ValueError:
+        uuid_arg = run("virsh", "--readonly", "-c", "qemu:///session", "domuuid", domain).encode()
     for path in Path("/proc").glob("[0-9]*"):
         try:
             if not (path / "exe").readlink().name.startswith("qemu-system-"):
                 continue
             args = (path / "cmdline").read_bytes().split(b"\0")
-            if any(flag == b"-uuid" and value == uuid.encode() for flag, value in zip(args, args[1:])):
+            if any(flag == b"-uuid" and value == uuid_arg for flag, value in zip(args, args[1:])):
                 return int(path.name)
         except OSError:
             continue
 
 
-def routes(domain):
-    pid = vm_pid(domain)
+def routes(domain, *, live=True):
+    pid = vm_pid(domain) if live else None
     clients = set()
     if pid:
         for item in json.loads(run("pw-dump")):
@@ -47,7 +51,7 @@ def routes(domain):
     for role, (_, endpoint, kind) in ROLES.items():
         devices = json.loads(run("pactl", "-f", "json", "list", endpoint + "s"))
         options = {d["name"]: d["description"] for d in devices if not d["name"].endswith(".monitor")}
-        streams = json.loads(run("pactl", "-f", "json", "list", kind))
+        streams = json.loads(run("pactl", "-f", "json", "list", kind)) if clients else []
         matches = [s for s in streams if str(s.get("properties", {}).get("client.id")) in clients]
         stream = matches[0] if len(matches) == 1 else None
         current = next((d["name"] for d in devices if stream and d["index"] == stream[endpoint]), None)
@@ -57,19 +61,17 @@ def routes(domain):
 
 def changes(state, picks):
     moves = []
-    for role, (_, endpoint, kind) in ROLES.items():
+    for role, (_, _, kind) in ROLES.items():
         devices, default, stream, current = state[role]
         target = picks[role] or default
-        if not current or target not in devices:
-            raise ValueError(f"{ROLES[role][0]} route unavailable. Check the device and refresh during guest audio.")
-        if current != target:
-            moves.append(("move-" + kind[:-1], str(stream["index"]), current, target))
+        if stream and current and target in devices and current != target:
+            moves.append((role, "move-" + kind[:-1], str(stream["index"]), current, target))
     return moves
 
 
 class Audio:
-    def __init__(self, box, domain, saved, edited):
-        self.domain, self.saved, self.edited = domain, saved, edited
+    def __init__(self, box, domain, saved, edited, vm_state):
+        self.domain, self.saved, self.edited, self.vm_state = domain, saved, edited, vm_state
         self.combos, self.state = {}, {}
         self.summary = Gtk.Label(xalign=0, wrap=True, selectable=True)
         box.add(self.summary)
@@ -93,7 +95,7 @@ class Audio:
         picks = self.saved.copy() if reset else self.picks()
         self.state = {}
         try:
-            state = routes(self.domain)
+            state = routes(self.domain, live=self.vm_state == "running")
             self.note.set_text("")
         except ERRORS as exc:
             self.note.set_text(str(exc))
@@ -108,7 +110,16 @@ class Audio:
             if picks[role] and picks[role] not in devices:
                 combo.append(picks[role], picks[role] + " (unavailable)")
             combo.set_active_id(picks[role])
-            active = devices.get(current, current or "No identifiable VM stream")
+            if self.vm_state == "shut off":
+                active = "VM is off"
+            elif self.vm_state != "running":
+                active = "No live route · " + self.vm_state
+            elif not state:
+                active = "Could not read host audio"
+            elif not stream:
+                active = "No identifiable Windows capture stream" if role == "input" else "No identifiable Windows playback stream"
+            else:
+                active = devices.get(current, current or "Stream has no host route")
             if stream and stream.get("corked"):
                 active += " (idle)"
             saved = devices.get(self.saved[role], self.saved[role] or "Host default")
@@ -118,48 +129,56 @@ class Audio:
         self.update()
 
     def update(self):
-        ready = False
+        picks = self.picks()
         if self.state:
-            try:
-                ready = bool(changes(self.state, self.picks()))
-            except ValueError as exc:
-                self.note.set_text(str(exc))
+            if self.vm_state == "shut off":
+                note = "Windows is off. You can still save device choices for the next start."
+            elif self.vm_state != "running":
+                note = "Live audio routing requires a running VM."
             else:
-                self.note.set_text("")
-        self.apply.set_sensitive(ready)
+                notes = []
+                for role, (devices, default, stream, current) in self.state.items():
+                    if (picks[role] or default) not in devices:
+                        notes.append(f"{ROLES[role][0]}: selected host device is not available.")
+                    elif not stream or not current:
+                        action = "microphone capture" if role == "input" else "sound playback"
+                        notes.append(f"For a live {ROLES[role][0].lower()} route, start {action} in Windows and refresh.")
+                note = "\n".join(notes)
+            self.note.set_text(note)
+        self.apply.set_sensitive(bool(self.state and changes(self.state, picks)))
         self.edited()
 
     def on_apply(self, *_):
         moved = []
         try:
-            for command, index, old, target in changes(routes(self.domain), self.picks()):
+            for role, command, index, old, target in changes(routes(self.domain), self.picks()):
                 run("pactl", command, index, target)
-                moved.append((command, index, old))
+                moved.append((role, command, index, old, target))
         except ERRORS as exc:
             failures = []
-            for command, index, old in reversed(moved):
+            for _, command, index, old, _ in reversed(moved):
                 try:
                     run("pactl", command, index, old)
                 except ERRORS as rollback:
                     failures.append(str(rollback))
             message = "Audio update failed. " + str(exc) + " ".join(failures)
         else:
-            message = "Applied to the running VM."
+            message = ""
         self.refresh()
-        if message == "Applied to the running VM.":
-            try:
-                confirmed = bool(self.state) and not changes(self.state, self.picks())
-            except ValueError:
-                confirmed = False
-            if not confirmed:
-                message = "The host accepted the request, but the selected routes could not be verified."
-        self.note.set_text(message)
+        if moved and not message:
+            if all(role in self.state and self.state[role][3] == target for role, _, _, _, target in moved):
+                message = "Applied to Windows: " + ", ".join(ROLES[m[0]][0].lower() for m in moved) + "."
+            else:
+                message = "The host accepted the move, but the new route could not be verified."
+        if message:
+            self.note.set_text(message)
 
 
 class Display:
     """Use the tray's own presets, persistence and viewer reconnection."""
     def __init__(self, box, domain, helper, bus_name, saved):
         self.domain, self.helper, self.saved = domain, helper, saved
+        self.vm_state = "checking VM state"
         self.label = Gtk.Label(xalign=0)
         self.combo = Gtk.ComboBoxText()
         self.apply = Gtk.Button(label="Apply Display Mode")
@@ -182,18 +201,22 @@ class Display:
 
     def sensitivity(self):
         mode = self.combo.get_active_id()
-        self.apply.set_sensitive(bool(mode and (mode != self.pref or
+        self.apply.set_sensitive(bool(self.vm_state == "running" and mode and (mode != self.pref or
                                  (self.current and mode != "fit" and mode != self.current))))
 
     def refresh(self, reset=False):
         self.pref = self.saved.read_text().strip() if self.saved.exists() else ""
-        try:
-            gpu = gpu_socket(self.domain)
-            display = "unix:" + str(gpu) if gpu.is_socket() else run("virsh", "-c", "qemu:///session", "vncdisplay", self.domain)
-            self.current = run(self.helper, "--current", display)
-        except ERRORS:
-            self.current = ""
-        self.label.set_text(f"VM resolution: {self.current or 'Unavailable'}    Saved: {self.pref or 'Unset'}")
+        self.current = ""
+        if self.vm_state == "running":
+            try:
+                gpu = gpu_socket(self.domain)
+                display = "unix:" + str(gpu) if gpu.is_socket() else run("virsh", "--readonly", "-c", "qemu:///session", "vncdisplay", self.domain)
+                self.current = run(self.helper, "--current", display)
+            except ERRORS:
+                pass
+        inactive = "VM is off" if self.vm_state == "shut off" else self.vm_state
+        value = self.current or ("Unavailable" if self.vm_state == "running" else inactive)
+        self.label.set_text(f"VM resolution: {value}    Saved: {self.pref or 'Unset'}")
         if reset:
             self.combo.set_active_id(self.pref or self.current)
         self.sensitivity()

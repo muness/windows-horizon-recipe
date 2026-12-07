@@ -14,6 +14,8 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 from workstation_controls import Audio, Display
+from workstation_diagnostics import Diagnostics
+from workstation_power import Power
 
 Q = "{http://libvirt.org/schemas/domain/qemu/1.0}"
 ET.register_namespace("qemu", Q[1:-1])
@@ -76,10 +78,11 @@ def main(profile):
     cfg = tomllib.loads(profile.read_text())
     domain = cfg["domain"]
     saved = Path(cfg["directory"]).expanduser() / "tray-media.json"
+    expected_uuid = (saved.parent / "domain.uuid").read_text().strip()
     def devices(inactive):
         args = ["dumpxml", domain] + (["--inactive"] if inactive else [])
         root = ET.fromstring(run(*VIRSH, *args))
-        if root.findtext("uuid") != (saved.parent / "domain.uuid").read_text().strip():
+        if root.findtext("uuid") != expected_uuid:
             raise ValueError("VM identity does not match the profile")
         values = [a.get("value", "") for a in root.findall(f"./{Q}commandline/{Q}arg")]
         settings = {"camera": "", "input": "", "output": ""}
@@ -93,11 +96,11 @@ def main(profile):
         return settings
 
     stored = devices(True)
-    running = run(*VIRSH, "domid", domain).strip().isdigit()
-    active = devices(False)["camera"] if running else None
-    win = Gtk.Window(title=domain + " · Workstation controls")
+    win = Gtk.Window(title=cfg.get("launcher_name", domain) + " · Controls")
     outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
     win.add(outer)
+    power_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    outer.add(power_bar)
     tabs = Gtk.Notebook()
     outer.add(tabs)
     def page(title):
@@ -105,14 +108,18 @@ def main(profile):
         tabs.append_page(panel, Gtk.Label(label=title))
         return panel
     box = page("Audio")
-    def choice(label, options, selected):
-        box.add(Gtk.Label(label=label, xalign=0))
-        widget = Gtk.ComboBoxText()
+    def populate(widget, options, selected):
+        widget.remove_all()
         for key, desc in options.items():
             widget.append(key, desc)
         if selected not in options:
             widget.append(selected, selected + " (configured)")
         widget.set_active_id(selected)
+
+    def choice(label, options, selected):
+        box.add(Gtk.Label(label=label, xalign=0))
+        widget = Gtk.ComboBoxText()
+        populate(widget, options, selected)
         box.add(widget)
         return widget
 
@@ -121,14 +128,14 @@ def main(profile):
             return
         picks = selected_settings()
         save.set_sensitive(picks != stored)
-        restart_button.set_sensitive(running and picks["camera"] != active)
 
     ready = False
-    audio = Audio(box, domain, {k: stored[k] for k in ("input", "output")}, update)
+    audio = Audio(box, expected_uuid, {k: stored[k] for k in ("input", "output")}, update, "checking VM state")
     box = page("Camera")
     cams = cameras()
-    camera = choice("Guest camera · changes take effect at next start", {"": "Off", **cams}, stored["camera"])
-    box.add(Gtk.Label(label="Current: " + (("FaceTime HD via VirtIO" if cfg.get("virtio_camera_socket") else cams.get(active, active or "Off")) if running else "VM stopped"), xalign=0))
+    camera = choice("Guest camera · save, then restart Windows to change", {"": "Off", **cams}, stored["camera"])
+    camera_current = Gtk.Label(xalign=0)
+    box.add(camera_current)
     if cfg.get("virtio_camera_socket"):
         camera.remove_all()
         camera.append("", "FaceTime HD via VirtIO")
@@ -141,7 +148,7 @@ def main(profile):
     def save_devices():
         settings = selected_settings()
         root = ET.fromstring(run(*VIRSH, "dumpxml", "--inactive", domain))
-        if root.findtext("uuid") != (saved.parent / "domain.uuid").read_text().strip():
+        if root.findtext("uuid") != expected_uuid:
             raise ValueError("VM identity does not match the profile")
         update_devices(root, settings)
         with tempfile.NamedTemporaryFile(suffix=".xml") as f:
@@ -169,27 +176,21 @@ def main(profile):
     save = button("Save device choices for next start", save_devices)
 
     def refresh():
-        os.execl(sys.executable, sys.executable, __file__, str(profile))
+        nonlocal cams
+        cams = cameras()
+        if not cfg.get("virtio_camera_socket"):
+            populate(camera, {"": "Off", **cams}, camera.get_active_id())
+        populate(source, source_options(), source.get_active_id())
+        refresh_live()
+        return "Device list refreshed."
     button("Refresh devices", refresh)
-
-    def restart():
-        prompt = Gtk.MessageDialog(transient_for=win, modal=True, message_type=Gtk.MessageType.QUESTION,
-                                   buttons=Gtk.ButtonsType.OK_CANCEL, text="Save devices and restart Windows?")
-        prompt.format_secondary_text("Save any work in Windows before continuing.")
-        confirmed = prompt.run() == Gtk.ResponseType.OK
-        prompt.destroy()
-        if not confirmed:
-            return "Cancelled."
-        save_devices()
-        subprocess.Popen([str(Path(__file__).with_name("restart-workstation")), str(profile), domain])
-        return "Requested a graceful Windows restart."
     box = tabs.get_nth_page(1)
-    restart_button = button("Save and restart to change guest camera…", restart)
     folder = Path.home() / ".config/blurcam"
     sourcefile = folder / "source"
     config = folder / "config.json"
-    source = choice("BlurCam physical input (live)", {"off": "Off", **{v: v for v in cams.values() if v != "BlurCam"}},
-                    sourcefile.read_text().strip() if sourcefile.exists() else "off")
+    def source_options():
+        return {"off": "Off", **{v: v for v in cams.values() if v != "BlurCam"}}
+    source = choice("BlurCam physical input (live)", source_options(), sourcefile.read_text().strip() if sourcefile.exists() else "off")
     blur = Gtk.CheckButton(label="Background blur")
     blur.set_active((json.loads(config.read_text()) if config.exists() else {}).get("blur", 35) > 1)
     box.add(blur)
@@ -229,7 +230,33 @@ def main(profile):
     button("Preview host BlurCam", preview)
     box = page("Display")
     bus = "org.kde.StatusNotifierItem.client_" + hashlib.sha256(domain.encode()).hexdigest()[:16]
-    Display(box, domain, Path(__file__).with_name("fit-vnc-window"), bus, saved.parent / "tray-resolution")
+    display = Display(box, domain, Path(__file__).with_name("fit-vnc-window"), bus, saved.parent / "tray-resolution")
+    diag_page = page("Diagnostics")
+    diagnostics = Diagnostics(diag_page, profile, cfg)
+
+    def refresh_live():
+        state = audio.vm_state
+        display.vm_state = state
+        audio.refresh()
+        if state == "running":
+            active = devices(False)["camera"]
+            desc = "FaceTime HD via VirtIO" if cfg.get("virtio_camera_socket") else cams.get(active, active or "Off")
+        else:
+            desc = "VM is off" if state == "shut off" else state
+        camera_current.set_text("Current: " + desc)
+        display.refresh()
+        if tabs.get_nth_page(tabs.get_current_page()) == diag_page:
+            diagnostics.refresh()
+
+    def on_state(state):
+        audio.vm_state = state
+        try:
+            refresh_live()
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            status.set_text(str(exc))
+
+    tabs.connect("switch-page", lambda _, panel, __: diagnostics.refresh() if panel == diag_page else None)
+    Power(power_bar, profile, domain, expected_uuid, on_state, status.set_text)
     outer.add(status)
     ready = True
     update()
