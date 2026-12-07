@@ -1,4 +1,6 @@
 domain = "client-a-work"
+# Optional application-menu name; defaults to "<domain> Windows VM".
+# launcher_name = "Client A Windows VM"
 directory = "~/VMs/client-a-work"
 emulator = "/usr/bin/qemu-system-aarch64"
 machine = "virt-11.1"

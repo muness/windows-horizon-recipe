@@ -132,23 +132,21 @@ def install_desktop(cfg, profile):
 
     apps = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'applications'
     locations = [
-        (apps, 'open', 'workstation'),
-        (Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'autostart', 'tray', 'workstation')
+        (apps, 'open', cfg.get('launcher_name', f'{domain} Windows VM')),
+        (Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'autostart', 'tray', f'{domain} workstation')
     ]
-    if cfg.get('secondary_display'):
-        locations.extend([(apps, 'view-gpu', 'Windows display'), (apps, 'view-boot', 'boot console')])
-    else:
-        for action in ('view-gpu', 'view-boot'):
-            (apps / f'horizon-{domain}-{action}.desktop').unlink(missing_ok=True)
     for directory, action, label in locations:
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / f'horizon-{domain}-{action}.desktop'
         command = ' '.join(quoted(arg) for arg in (ROOT / 'recipe', action, '--profile', profile))
         with tempfile.NamedTemporaryFile('w', dir=directory, delete=False) as f:
-            f.write(f'[Desktop Entry]\nType=Application\nName={domain} {label}\n'
+            f.write(f'[Desktop Entry]\nType=Application\nName={" ".join(label.splitlines())}\n'
                     f'Exec={command}\nIcon=computer\nTerminal=false\nCategories=System;\n')
         os.replace(f.name, target)
         print(target)
+    # Older installs exposed the diagnostic viewers as separate applications.
+    for action in ('view-gpu', 'view-boot'):
+        (apps / f'horizon-{domain}-{action}.desktop').unlink(missing_ok=True)
 
 
 def main():

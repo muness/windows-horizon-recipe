@@ -10,6 +10,8 @@ Follow the signal through three places: the Linux host, the local Windows workst
 4. To switch docks during a session, open **Camera, sound and display → Audio**. Compare the **Current** and **Saved** rows for the microphone and speakers. Select the endpoints, then click **Apply Audio Now**. The button enables when it can identify the guest streams and a selected route differs. If a stream is missing, start the guest recording or playback test and refresh the panel. **Host default** resolves to the current host device when applied. Use **Save device choices for next start** to keep the selection. For independent manual routing, the **Recording** and **Playback** tabs in `pavucontrol` show the streams while in use.
 5. In Horizon, allow microphone/webcam access if prompted. In the remote desktop, test Windows audio first, then select the redirected speaker and microphone in the meeting app. Reopen the app if it retained an old endpoint. In a Zoom meeting, check **Statistics → VDI** for plugin connection before attributing lag to host audio.
 
+**Verify the next start, not just the current stream.** The panel saves the endpoint names in the inactive libvirt definition and `tray-media.json` in the VM directory. Back up that file with the private profile; set `output` in the profile for fresh installations. In `virsh -c qemu:///session dumpxml --inactive DOMAIN`, the `pipewire,id=winaudio` argument should include `out.name=` with the intended sink name. The launcher uses the host default for that boot if the selected device is unplugged, without erasing the saved choice. Reconnecting the dock mid-session is not a cold start: check **Current**, and use **Apply Audio Now** if needed.
+
 ### Clicks in speaker playback during calls
 
 Watch `pw-top` during audible clicks. Compare the **change** in ERR on QEMU's playback stream and on the physical sink over the same interval. Use `pactl list sink-inputs` to identify playback if QEMU has two similarly named streams. Rising QEMU errors alongside a steady sink counter warrant checking the host scheduler before increasing audio latency.
@@ -22,6 +24,8 @@ Watch `pw-top` during audible clicks. Compare the **change** in ERR on QEMU's pl
 ### Keep direct RTKit scheduling across VM starts
 
 On the reference host, the default portal path gave QEMU’s audio thread round-robin priority 1 with a zero real-time CPU limit. Two boots ended shortly afterward. Selecting RTKit directly gave the thread round-robin priority 20 with a 200,000 µs limit, and Windows reached the desktop. A 15-second Windows playback test recorded zero new QEMU or sink errors. Use the following setup to reproduce that configuration per VM.
+
+On Omarchy, first check whether `omarchy-settings` already supplies `/etc/pipewire/client.conf.d/50-omarchy-rtkit.conf` with `rtportal.enabled = false`. If it does, check the running VM before adding any override: `journalctl -b -u rtkit-daemon` should show the actual QEMU audio thread granted real-time priority. Confirm its scheduling class and timeout as in step 3 below. When these match, no per-VM copy of the client configuration is needed.
 
 1. After preparing the VM directory, copy the host’s stock `/usr/share/pipewire/client.conf` into that directory as `pipewire-rtkit-client.conf`. In the existing `libpipewire-module-rt` module’s `args` block, enable these three settings. Keep the remainder of the client configuration, including the native protocol module.
 
