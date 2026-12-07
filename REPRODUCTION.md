@@ -52,11 +52,25 @@ At Windows setup's network step, load the NetKVM folder. Once at the Windows des
 
 ```powershell
 D:\install-display.ps1 -DriverRoot E:\
-# For the patched helper, use this invocation instead:
-D:\install-display.ps1 -DriverRoot E:\ -ResizeHelper D:\viogpuap.exe
+# For the patched helper, supply its SHA-256 recorded on your build host:
+D:\install-display.ps1 -DriverRoot E:\ -ResizeHelper D:\viogpuap.exe -ResizeHelperSHA256 $buildHash
+# On an installed, logged-in guest, add -HelperOnly to skip all driver installs.
 ```
 
 For UTM media, pass `E:\Drivers`. The script stages all three drivers and registers the automatic `vgpusrv` service with the matching helper in the same directory. The display INF installs its kernel driver; that alone does not install the user-mode resize service. Verify `Get-Service vgpusrv` and confirm the resolution changes in Windows itself.
+
+On the dual-display profile, Windows must use the VirtIO desktop, not the firmware framebuffer. Choose **PC screen only** if that selects VirtIO on your guest; verify which screen shows the local Windows desktop rather than relying on the projection label. In a verified dual-head installation the stock helper stopped after adapter 0 even after a service restart. The signed kernel driver stayed in place; the patched user-mode helper in `patches/display/` selected the active adapter. Use the patched installation above for that topology, subject to your organization's application policy. Do not disable signing, Secure Boot or script policy.
+
+Keep the patched ARM64 helper, its license and the exact setup media with your VM recovery inputs; the VirtIO driver ISO alone gives you the stock helper again. Verify a reinstall by selecting **2560×1600** in the tray, then your saved preset: both the guest's resolution and the GPU framebuffer (`tools/fit-vnc-window --current unix:$XDG_RUNTIME_DIR/DOMAIN-gpu.sock`) must follow. To restore the viewer and tray after a host reinstall, run `./recipe install-desktop --profile /path/to/profile.toml` and log in again. The launcher starts the reconnect monitor; no boot-time VM autostart is required.
+
+For a build without the Microsoft SDK, apply `patches/display/virtio-display-resize.patch` to [the pinned driver source](https://github.com/virtio-win/kvm-guest-drivers-windows/tree/47e330f26153619255c3190c6aa8810cd9e7b7fd), then use `patches/display/build-mingw.sh`. Unpack [LLVM-MinGW's UCRT toolchain](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202) for the **build host**, and place Wine 11.0's [`d3dkmthk.h`](https://github.com/wine-mirror/wine/blob/wine-11.0/include/ddk/d3dkmthk.h) and [`d3dukmdt.h`](https://github.com/wine-mirror/wine/blob/wine-11.0/include/d3dukmdt.h) together in a private include directory. From an empty build directory:
+
+```sh
+/path/to/recipe/patches/display/build-mingw.sh /path/to/llvm-mingw /path/to/wine-headers /path/to/patched-virtio-source
+sha256sum viogpuap.exe
+```
+
+The executable is locally built, not a Microsoft-signed package. Set `$buildHash` in the elevated Windows console to that SHA-256, not a hash read from the guest after copying. `-HelperOnly` checks the installed service against the stock driver media, refuses to overwrite an unknown helper, and retains `viogpuap.exe.stock` in `Program Files\VirtIO Display Resize`. If a service/driver update changes the hashes, review the new package first. To roll back the user-mode change, stop `vgpusrv`, restore that verified `.stock` file as `viogpuap.exe`, and start the service. There is no need to restart Windows or replace the kernel driver.
 
 For host↔VM clipboard, the reference used the VirtIO serial driver, an automatic LocalSystem `vdservice` and its companion patched ARM64 `vdagent.exe`. Use compatible service and agent binaries from your selected guest-tools distribution. The source/build notes are in README. Install both into one directory, register the service through its installer, and check `Get-CimInstance Win32_Service -Filter "Name='vdservice'"` to locate the active binaries before replacing a helper. Test Unicode text in each direction. The reference clipboard fix was verified in the virt-manager console; verify the selected Remmina build separately. Remote Horizon clipboard also depends on client policy. [UTM guest-tools installer source](https://github.com/utmapp/spice-nsis/blob/main/win-guest-tools.nsis)
 

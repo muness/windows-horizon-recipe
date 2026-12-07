@@ -53,6 +53,26 @@ class TrayLifetime(unittest.TestCase):
             self.assertEqual(probe.call_args.kwargs['env']['LIBVIRT_AUTOSTART'], '0')
             launch.assert_not_called()
 
+    def test_delayed_guest_restores_saved_mode_without_reopening_viewer(self):
+        menu = SimpleNamespace(resize_process=None, pending=None, mode='3840x1600', last_fit=None)
+        sync = lambda: self.tray['Menu'].sync_resolution(menu)
+        window = b'[{"mapped":true,"title":"test-vm","class":"remmina","size":[1600,1000],"address":"a"}]'
+        with patch.object(subprocess, 'check_output', side_effect=lambda args, **_: window if args[0] == 'hyprctl' else b'127.0.0.1:0'), \
+             patch.object(subprocess, 'Popen') as resize, patch('time.monotonic') as clock:
+            clock.return_value = 0
+            resize.return_value.poll.side_effect = [1, 0]
+            sync()
+            sync()
+            self.assertEqual(resize.call_count, 1)
+            clock.return_value = 31
+            sync()
+            self.assertEqual(resize.call_args.args[0][1], '3840x1600')
+            self.assertEqual(resize.call_count, 2)
+            sync()
+            clock.return_value = 300
+            sync()
+            self.assertEqual(resize.call_count, 2)
+
     def test_each_menu_launcher_has_its_own_scope(self):
         with patch.object(subprocess, 'Popen') as popen:
             for key, (_, command) in self.tray['ACTIONS'].items():

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 
 import dbus
 import dbus.mainloop.glib
@@ -134,6 +135,8 @@ class Menu(dbus.service.Object):
         self.resize_process = None
         self.pending = None
         self.last_fit = None
+        self.retries = 0
+        self.retry_at = None
         self.mode = RESOLUTION_FILE.read_text().strip() if RESOLUTION_FILE.exists() else ""
         GLib.timeout_add_seconds(2, self.sync_resolution)
 
@@ -144,6 +147,9 @@ class Menu(dbus.service.Object):
             if result is None:
                 return True
             self.resize_process = None
+            if result and not notify and self.retries:
+                # Windows may show a desktop before the resize service is ready.
+                self.retry_at = time.monotonic() + 30
             if notify:
                 label = size.replace("x", "×")
                 message = {
@@ -166,9 +172,14 @@ class Menu(dbus.service.Object):
                 width, height = window["size"]
                 target = self.mode if self.mode != "fit" else f"{max(640, width // 2 * 2)}x{max(480, height // 2 * 2)}"
                 key = (window["address"], target)
-                if self.last_fit == key:
+                if self.last_fit != key:
+                    self.last_fit = key
+                    self.retries = 3
+                elif self.retry_at is None or time.monotonic() < self.retry_at:
                     return True
-                self.last_fit = key
+                else:
+                    self.retries -= 1
+                self.retry_at = None
             except (ValueError, OSError, subprocess.SubprocessError):
                 return True
         self.pending = None
@@ -182,6 +193,8 @@ class Menu(dbus.service.Object):
                 process = subprocess.Popen(command)
                 self.resize_process = (process, target, notify)
             except (OSError, subprocess.SubprocessError):
+                if not notify and self.retries:
+                    self.retry_at = time.monotonic() + 30
                 if notify:
                     subprocess.Popen(["notify-send", "Windows resolution", "Saved for the next VM launch."])
         return True

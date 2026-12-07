@@ -10,6 +10,8 @@ from gi.repository import Atspi, GLib
 
 DOMAIN = sys.argv[1]
 TITLES = {DOMAIN, DOMAIN + " (boot console)"}
+app = None
+pending = 0
 last_retry = 0
 attempts = 0
 
@@ -22,35 +24,85 @@ def descendants(node):
 
 
 def failed_viewer():
-    for app in Atspi.get_desktop(0):
-        if not app or app.get_name() != "org.remmina.Remmina":
+    for window in app:
+        if window.get_name() not in TITLES:
             continue
-        for window in app:
-            if window.get_name() not in TITLES:
+        for tab in descendants(window):
+            if tab.get_role() != Atspi.Role.PAGE_TAB or not tab.get_state_set().contains(Atspi.StateType.SELECTED):
                 continue
-            nodes = list(descendants(window))
-            for tab in nodes:
-                if tab.get_role() != Atspi.Role.PAGE_TAB or not tab.get_state_set().contains(Atspi.StateType.SELECTED):
-                    continue
-                labels = [node.get_name().lower() for node in descendants(tab) if node.get_role() == Atspi.Role.LABEL]
-                if any("vnc connection" in label and any(term in label for term in ("closed", "timed out", "lost", "failed")) for label in labels):
-                    return next((b for b in nodes if b.get_role() == Atspi.Role.PUSH_BUTTON and b.get_name() == "Reconnect"), None)
+            for node in descendants(tab):
+                if node.get_role() == Atspi.Role.LABEL:
+                    label = node.get_name().lower()
+                    if "vnc connection" in label and any(term in label for term in ("closed", "timed out", "lost", "failed")):
+                        return next((b for b in descendants(window) if b.get_role() == Atspi.Role.PUSH_BUTTON and b.get_name() == "Reconnect"), None)
+            break
     return None
 
 
-while True:
+def schedule(seconds):
+    global pending
+    if not pending:
+        pending = GLib.timeout_add_seconds(seconds, check)
+
+
+def check():
+    global pending, attempts, last_retry
+    pending = 0
     try:
-        button = failed_viewer()
-        if button is None:
-            if time.monotonic() - last_retry > 20:
-                attempts = 0
-        elif attempts < 3 and time.monotonic() - last_retry > 5:
-            result = subprocess.run(["virsh", "-c", "qemu:///session", "domstate", DOMAIN], capture_output=True, text=True, timeout=3)
-            if result.stdout.strip() == "running":
-                last_retry = time.monotonic()
-                attempts += 1
-                if button.do_action(0):
-                    print("Requested reconnect for workstation VNC", flush=True)
+        if app is None or (button := failed_viewer()) is None:
+            return False
+        now = time.monotonic()
+        if now - last_retry > 20:
+            attempts = 0
+        if attempts < 3:
+            if now - last_retry < 5:
+                schedule(5)
+            else:
+                state = subprocess.run(["virsh", "-c", "qemu:///session", "domstate", DOMAIN], capture_output=True, text=True, timeout=3)
+                if state.stdout.strip() == "running":
+                    last_retry, attempts = now, attempts + 1
+                    if button.do_action(0):
+                        print("Requested reconnect for workstation VNC", flush=True)
+                    schedule(5)
     except (GLib.Error, subprocess.TimeoutExpired):
         pass
-    time.sleep(2)
+    return False
+
+
+def changed(event, *_):
+    # Remmina hides its drawing area before showing the disconnect panel.
+    # A hidden background tab may also be selected after a failure.
+    try:
+        role = event.source.get_role()
+        if ((role == Atspi.Role.DRAWING_AREA and not event.detail1)
+                or (role == Atspi.Role.PAGE_TAB and event.detail1)):
+            schedule(1)
+    except GLib.Error:
+        pass
+
+
+listener = Atspi.EventListener.new(changed)
+events = ("object:state-changed:showing", "object:state-changed:selected")
+
+
+def watch_app():
+    global app
+    try:
+        current = next((a for a in Atspi.get_desktop(0) if a and a.get_name() == "org.remmina.Remmina"), None)
+        if current != app:
+            if app is not None:
+                for event in events:
+                    listener.deregister(event)
+            app = current
+            if app is not None:
+                for event in events:
+                    listener.register_with_app(event, [], app)
+                schedule(1)
+    except GLib.Error:
+        pass
+    return True
+
+
+watch_app()
+GLib.timeout_add_seconds(5, watch_app)
+GLib.MainLoop().run()
