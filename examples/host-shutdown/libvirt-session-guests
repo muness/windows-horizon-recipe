@@ -1,0 +1,49 @@
+#!/usr/bin/bash
+set -euo pipefail
+export LC_ALL=C
+
+# Do not start libvirt during shutdown if there were no guests this session.
+libvirt_runtime=${XDG_RUNTIME_DIR:?}/libvirt
+if [[ ! -S $libvirt_runtime/virtqemud-sock && ! -S $libvirt_runtime/libvirt-sock ]]; then
+  exit 0
+fi
+
+virsh_session() {
+  /usr/bin/timeout 5s /usr/bin/virsh --quiet --connect 'qemu:///session?autostart=0' "$@"
+}
+
+if [[ ${1-} == --list ]]; then
+  virsh_session list --name
+  exit
+fi
+
+active=$(virsh_session list --uuid)
+[[ -n $active ]] || exit 0
+readarray -t guests <<< "$active"
+deadline=$((SECONDS + 90))
+for guest in "${guests[@]}"; do
+  (( SECONDS < deadline )) || break
+  state=$(virsh_session domstate "$guest") || continue
+  case $state in
+    'shut off') continue ;;
+    paused) virsh_session resume "$guest" || continue ;;
+    pmsuspended) virsh_session dompmwakeup "$guest" || continue ;;
+  esac
+  echo "Requesting guest shutdown: $guest"
+  if ! virsh_session shutdown "$guest"; then
+    echo "Could not request shutdown for guest $guest" >&2
+  fi
+done
+
+while true; do
+  remaining=$(virsh_session list --uuid)
+  if [[ -z $remaining ]]; then
+    echo 'All libvirt session guests are off.'
+    exit 0
+  fi
+  if (( SECONDS >= deadline )); then
+    printf 'Graceful shutdown timed out; still active:\n%s\n' "$remaining" >&2
+    exit 1
+  fi
+  /usr/bin/sleep 1
+done

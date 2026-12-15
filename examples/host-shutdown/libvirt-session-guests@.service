@@ -1,0 +1,16 @@
+[Unit]
+Description=Shut down libvirt session guests for UID %i
+# Stop before the user manager takes down the QEMU processes and sockets.
+After=user@%i.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=%i
+Environment=XDG_RUNTIME_DIR=%t/user/%i
+ExecStart=/usr/bin/true
+ExecStop=/usr/local/libexec/libvirt-session-guests
+TimeoutStopSec=105s
+
+[Install]
+WantedBy=multi-user.target
