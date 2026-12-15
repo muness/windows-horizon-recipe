@@ -30,8 +30,9 @@ virsh -c qemu:///session domstate DOMAIN
 - **Start** with the Controls window's Start, the tray, or `tools/start-domain DOMAIN --profile PROFILE`.
   Only `start-domain` attaches the `[[vpn]]` NICs and the SSH forward for that boot; plain
   `virsh start` leaves both out. It prints notes on stderr (missing VPN socket, camera left off).
-- **Shut down** with `virsh -c qemu:///session shutdown DOMAIN` or the window's Shut Down. Windows once
-  ignored this for minutes while shutting down inside Windows worked. Wait; do not escalate to
+- **Shut down** with `virsh -c qemu:///session shutdown DOMAIN` or the window's Shut Down. If the guest
+  ignores it for more than a minute, its power-button action is probably not "Shut down": run
+  `examples/guest-management/guest-power-button.ps1` through `guest-ps` and ask again. Do not escalate to
   `destroy` without asking.
 - A change to NICs, devices or the profile's devices needs a cold start (shut down, then start), not a
   Windows restart: a restart keeps the same QEMU process.

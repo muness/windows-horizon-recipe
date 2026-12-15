@@ -33,6 +33,13 @@ if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction Silentl
 }
 Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -RemoteAddress 10.0.2.2 -Profile Any -Enabled True
 
+# Make the VM's ACPI power button shut Windows down, so `virsh shutdown` and the host-shutdown
+# service work (see guest-power-button.ps1).
+$button = '7648efa3-dd9c-4e3e-b566-50f929386280'
+powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS $button 3
+powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS $button 3
+powercfg /setactive SCHEME_CURRENT
+
 Restart-Service sshd
 Get-Service sshd | Format-List Name, Status, StartType
 whoami

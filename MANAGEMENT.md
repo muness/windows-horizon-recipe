@@ -33,6 +33,7 @@ Reference scripts are in `examples/guest-management/`.
 - **Don't type the script in.** Remmina's *Send clipboard content as keystrokes* left a key held down in the guest, so a letter repeated until the guest was reset. The CD swap needs no clipboard and no network.
 - **A bare `change` didn't show the new CD in Windows.** Eject first, then change, which `insert-iso` does.
 - **Quoting through SSH into Windows PowerShell breaks** even for short commands (`$_`, nested quotes). Always send a script file and run it with `-File`, which is what `guest-ps` does.
+- **Make `virsh shutdown` work.** Windows may ignore the ACPI power button. `guest-power-button.ps1` sets its action to "Shut down" (run it with `guest-ps`; the bootstrap script already does this). It also makes the host-shutdown service work.
 - **Run a script in the signed-in user's session** (to read that session's clipboard, say) with a scheduled task whose principal is the account's **SID** and logon type Interactive. A `DOMAIN\user` name failed with "No mapping between account names and security IDs" on the reference guest, whose profile is redirected to OneDrive (probably a Microsoft-account sign-in; not checked).
 - **Your PowerShell profile prints an error on every call** if scripts are disabled for the guest. It is harmless; `guest-ps` filters those lines.
 

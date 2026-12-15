@@ -46,10 +46,13 @@ You should see `Requesting guest shutdown: UUID` and `All libvirt session guests
 
 ## Things that went wrong
 
-- A Windows guest ignored `virsh shutdown` for four minutes on the reference machine, while shutting
-  down from inside Windows worked. If your guest does that, this service times out and the host
-  powers it off. The cause was not found; test `virsh -c qemu:///session shutdown DOMAIN` on your
-  guest before relying on this service.
+- **A Windows guest ignored `virsh shutdown`** for minutes on the reference machine, while shutting
+  down from inside Windows worked. Probable cause: Windows' power-button action was not "Shut down" (the
+  guest logged no shutdown event). Run
+  [`examples/guest-management/guest-power-button.ps1`](../guest-management/guest-power-button.ps1) in the
+  guest once; the setting lives in the power scheme and survived a reboot. After it, the same request
+  shut the guest off in about ten seconds. This service sends exactly that request, so it needs this
+  fix in the guest. Test `virsh -c qemu:///session shutdown DOMAIN` before relying on the service.
 - Afterwards `virsh` once failed with "Function not implemented" on lock and token files. Stopping the
   session's `virtqemud` with no guests running, and letting it respawn, fixed it. The cause was not
   found.
