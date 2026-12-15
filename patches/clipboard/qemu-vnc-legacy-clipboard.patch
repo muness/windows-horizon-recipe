@@ -1,0 +1,80 @@
+diff --git a/ui/vnc-clipboard.c b/ui/vnc-clipboard.c
+--- a/ui/vnc-clipboard.c
++++ b/ui/vnc-clipboard.c
+@@ -245,6 +245,53 @@
+     vnc_flush(vs);
+ }
+ 
++/*
++ * Clients without the extended clipboard pseudo-encoding (LibVNCClient, so
++ * Remmina among others) only understand the original ServerCutText message:
++ * Latin-1 text, no type negotiation. Relay the guest's text clipboard to them
++ * that way. The guest side first announces the clipboard without data, so ask
++ * for the text; the update that carries it arrives as another UPDATE_INFO.
++ */
++static void vnc_clipboard_relay_legacy(VncState *vs, QemuClipboardInfo *info)
++{
++    QemuClipboardContent *text = &info->types[QEMU_CLIPBOARD_TYPE_TEXT];
++    g_autofree char *latin1 = NULL;
++    gsize len = 0;
++
++    if (!info->owner || !info->owner->guest ||
++        info->selection != QEMU_CLIPBOARD_SELECTION_CLIPBOARD ||
++        !text->available || info == vs->cbinfo) {
++        return;
++    }
++    if (!text->data) {
++        qemu_clipboard_request(info, QEMU_CLIPBOARD_TYPE_TEXT);
++        return;
++    }
++    if (text->size > (1 << 20)) {
++        return;
++    }
++
++    /* Characters outside Latin-1 become '?'; the old message can't carry them. */
++    latin1 = g_convert_with_fallback(text->data, text->size, "ISO-8859-1",
++                                     "UTF-8", (char *)"?", NULL, &len, NULL);
++    if (!latin1) {
++        return;
++    }
++
++    qemu_clipboard_info_unref(vs->cbinfo);
++    vs->cbinfo = qemu_clipboard_info_ref(info);
++
++    vnc_lock_output(vs);
++    vnc_write_u8(vs, VNC_MSG_SERVER_CUT_TEXT);
++    vnc_write_u8(vs, 0);
++    vnc_write_u8(vs, 0);
++    vnc_write_u8(vs, 0);
++    vnc_write_u32(vs, len);
++    vnc_write(vs, latin1, len);
++    vnc_unlock_output(vs);
++    vnc_flush(vs);
++}
++
+ static void vnc_clipboard_notify(Notifier *notifier, void *data)
+ {
+     VncState *vs = container_of(notifier, VncState, cbpeer.notifier);
+@@ -252,8 +299,8 @@
+ 
+     switch (notify->type) {
+     case QEMU_CLIPBOARD_UPDATE_INFO:
+-        /* ignore the update if client does not want ext messages */
+         if (!vnc_has_feature(vs, VNC_FEATURE_CLIPBOARD_EXT)) {
++            vnc_clipboard_relay_legacy(vs, notify->info);
+             return;
+         }
+ 
+diff --git a/ui/vnc.c b/ui/vnc.c
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -2775,6 +2775,9 @@
+     vnc_client_cache_auth(vs);
+     vnc_qmp_event(vs, QAPI_EVENT_VNC_INITIALIZED);
+ 
++    /* Every client gets guest clipboard updates, in whichever form it understands. */
++    vnc_clipboard_peer_register(vs);
++
+     vnc_read_when(vs, protocol_client_msg, 1);
+ 
+     return 0;
