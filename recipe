@@ -133,6 +133,7 @@ def install_desktop(cfg, profile):
     apps = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'applications'
     locations = [
         (apps, 'open', cfg.get('launcher_name', f'{domain} Windows VM')),
+        (apps, 'controls', cfg.get('launcher_name', f'{domain} Windows VM') + ' · Controls'),
         (Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'autostart', 'tray', f'{domain} workstation')
     ]
     for directory, action, label in locations:
@@ -151,7 +152,7 @@ def install_desktop(cfg, profile):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['prepare', 'render', 'view', 'view-gpu', 'view-boot', 'resize', 'tray', 'open', 'install-desktop'])
+    parser.add_argument('action', choices=['prepare', 'render', 'view', 'view-gpu', 'view-boot', 'resize', 'tray', 'controls', 'open', 'install-desktop'])
     parser.add_argument('--profile', default='profile.toml')
     parser.add_argument('--install-media', action='store_true')
     parser.add_argument('--size')
@@ -166,6 +167,8 @@ def main():
         return
     if a.action == 'tray':
         os.execl(str(ROOT / 'tools/workstation-tray'), 'workstation-tray', str(Path(a.profile).resolve()))
+    if a.action == 'controls':
+        os.execl(str(ROOT / 'tools/media-panel'), 'media-panel', str(Path(a.profile).resolve()))
     if a.action == 'open':
         # The desktop launcher may itself belong to a short-lived service.
         # Give an auto-spawned session daemon a scope independent of that caller.
