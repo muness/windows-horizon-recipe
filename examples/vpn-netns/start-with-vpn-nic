@@ -1,0 +1,94 @@
+#!/usr/bin/python3
+"""Boot the saved guest once with a second NIC on passt inside the VPN namespace.
+
+The saved libvirt definition is untouched, so a normal start has only the ordinary NIC. The
+first NIC keeps QEMU's built-in user network (internet, anything not behind the VPN); the
+second is the VPN path. Route private networks to it inside the guest (guest-routes.example.ps1).
+
+Usage: start-with-vpn-nic DOMAIN [--socket PATH]
+A running guest has no free PCIe hotplug slot, so this only boots a powered-off guest.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+Q = '{http://libvirt.org/schemas/domain/qemu/1.0}'
+V = ['virsh', '-c', 'qemu:///session']
+START_DOMAIN = Path(__file__).resolve().parents[2] / 'tools/start-domain'
+
+# Reuse the recipe's one-boot fallbacks for detached cameras and audio devices.
+loader = importlib.machinery.SourceFileLoader('start_domain', str(START_DOMAIN))
+spec = importlib.util.spec_from_loader('start_domain', loader)
+start_domain = importlib.util.module_from_spec(spec)
+loader.exec_module(start_domain)
+
+
+def next_mac(mac):
+    octets = mac.split(':')
+    octets[-1] = f'{(int(octets[-1], 16) + 1) % 256:02x}'
+    return ':'.join(octets)
+
+
+def main(domain, socket_path):
+    state = subprocess.check_output([*V, 'domstate', domain], text=True,
+                                    env={**os.environ, 'LC_ALL': 'C'}).strip()
+    if state != 'shut off':
+        raise SystemExit(f'{domain}: {state}; this only boots a powered-off guest')
+    if not os.path.exists(socket_path):
+        raise SystemExit(f'{socket_path} is missing; run vpn-passt up first')
+    root = ET.fromstring(subprocess.check_output([*V, 'dumpxml', '--inactive', domain]))
+    changes = start_domain.temporary_devices(root)
+    devices = root.find('devices')
+    nics = devices.findall('interface')
+    if len(nics) != 1 or nics[0].get('type') != 'user':
+        raise SystemExit('Expected exactly one user-mode NIC in the saved definition')
+
+    # New PCIe root port on the next function of the existing root-port slot.
+    ports = [c for c in devices.findall('controller')
+             if c.get('type') == 'pci' and c.get('model') == 'pcie-root-port']
+    slot = ports[0].find('address').get('slot')
+    function = len([c for c in ports if c.find('address').get('slot') == slot])
+    if function > 7:
+        raise SystemExit('No free function on the root-port slot')
+    index = max(int(c.get('index')) for c in ports) + 1
+    chassis = max(int(c.find('target').get('chassis')) for c in ports) + 1
+    port = max(int(c.find('target').get('port'), 16) for c in ports) + 1
+    controller = ET.Element('controller', type='pci', index=str(index), model='pcie-root-port')
+    ET.SubElement(controller, 'model', name='pcie-root-port')
+    ET.SubElement(controller, 'target', chassis=str(chassis), port=hex(port))
+    ET.SubElement(controller, 'address', type='pci', domain='0x0000', bus='0x00',
+                  slot=slot, function=hex(function))
+    devices.insert(list(devices).index(ports[-1]) + 1, controller)
+
+    # Windows keeps one adapter per MAC: the first NIC stays exactly as it was.
+    mac = next_mac(nics[0].find('mac').get('address'))
+    # JSON syntax like libvirt's own devices. A legacy-syntax -device with bus=pci.N failed with
+    # "Bus 'pci.N' not found" here; the same device in JSON worked.
+    # reconnect-ms lets the NIC rejoin after passt restarts instead of staying disconnected.
+    netdev = {'type': 'stream', 'id': 'vpnnet', 'server': False, 'reconnect-ms': 1000,
+              'addr': {'type': 'unix', 'path': socket_path}}
+    nic = {'driver': 'virtio-net-pci', 'netdev': 'vpnnet', 'mac': mac, 'bus': f'pci.{index}', 'addr': '0x0'}
+    cmd = root.find(Q + 'commandline')
+    for value in ('-netdev', json.dumps(netdev), '-device', json.dumps(nic)):
+        ET.SubElement(cmd, Q + 'arg', value=value)
+
+    with tempfile.NamedTemporaryFile(suffix='.xml') as f:
+        ET.ElementTree(root).write(f, encoding='utf-8')
+        f.flush()
+        subprocess.run([*V, 'create', '--validate', f.name], check=True)
+    print('; '.join([*changes, f'VPN NIC {mac} on {socket_path} for this boot']), file=sys.stderr)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('domain')
+    parser.add_argument('--socket', default=f'/run/user/{os.getuid()}/vpn-passt.sock')
+    args = parser.parse_args()
+    main(args.domain, args.socket)

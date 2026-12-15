@@ -71,6 +71,8 @@ bcdedit /set '{fwbootmgr}' timeout 0
 
 **Sound.** HDA duplex provides Windows Speakers and Line In. Pick Linux PipeWire nodes in the profile if you need a fixed microphone or sink. Verify a Windows test sound and a microphone recording before testing a remote call. Moving to another dock can change node names.
 
+**Full-tunnel VPN.** If the VPN Horizon needs cuts off the guest's other connections, run its client on the Linux host in a network namespace and give the guest a second NIC for it. [Approach, pitfalls and Cisco Secure Client example scripts](VPN.md).
+
 **Native VirtIO camera.** An ARM64 Windows driver can carry a 640×480 FaceTime HD feed through to Horizon and Zoom. The optional route uses a socket-activated Rust backend and a QEMU build with the VirtIO media frontend. [Build, install, verify and roll back](media/virtio/README.md).
 
 **USB camera on upstream QEMU 11.2.0-rc3 (Secure Boot guest).** Use USB Video Class so Windows can use its inbox camera driver; this does not need the VirtIO lab driver's test signer. Start with a fresh unpack of the signature-verified upstream `qemu-11.2.0-rc3.tar.xz`, not a running VM's QEMU tree. Install the PipeWire, slirp, OpenGL/virgl, SPICE protocol and camera conversion build dependencies described below. From the root of this recipe:

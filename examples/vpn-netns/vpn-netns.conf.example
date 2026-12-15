@@ -1,0 +1,20 @@
+# /etc/vpn-netns.conf: install root-owned and not group- or world-writable.
+#   sudo install -m 644 -o root -g root vpn-netns.conf.example /etc/vpn-netns.conf
+# The tools refuse to run if this file is writable by anyone but root.
+
+# The vendor's Linux package, copied somewhere only root can change, and its SHA-256.
+# Take the package from your VPN administrator; it is proprietary and not part of this recipe.
+#   sudo install -d -m 700 /var/lib/vpn-netns
+#   sudo install -m 600 cisco-secure-client-vpn_X.Y.Z_arm64.deb /var/lib/vpn-netns/client.deb
+VPN_CLIENT_DEB=/var/lib/vpn-netns/client.deb
+VPN_CLIENT_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+
+# A name the namespace's own uplink resolves before the tunnel exists. The launcher refuses to
+# start the client when it doesn't, which catches a broken uplink early.
+VPN_GATEWAY_HOST=vpn.example.com
+
+# Optional. The tunnel device the client creates (Cisco Secure Client: cscotun0).
+#VPN_TUNNEL_DEV=cscotun0
+
+# Optional. A name only the tunnel's DNS resolves and which answers HTTPS; used by `vpn-passt probe`.
+#VPN_TEST_HOST=intranet.corp.example

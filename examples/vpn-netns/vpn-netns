@@ -1,0 +1,167 @@
+#!/usr/bin/bash
+# Cisco Secure Client (Linux .deb) in its own network namespace. No container, no boot-time changes.
+# up: create the namespace and start the client; ui: show its window on your Wayland desktop;
+# status: inspect both networks; down: stop the client and drop its temporary state.
+# Run as root through sudo or pkexec: vpn-netns up | ui WAYLAND_DISPLAY | status | down
+# Configuration lives in /etc/vpn-netns.conf (root-owned); see vpn-netns.conf.example.
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+unit=vpn-netns.service
+ns=vpn
+run=/run/vpn-netns
+client=/opt/cisco/secureclient
+link=ve-vpn   # host end; systemd-networkd's stock ve-*.network gives it DHCP and masquerading
+peer=vpn0     # namespace end
+
+# The desktop user who asked for root, from sudo or pkexec.
+user=${SUDO_USER:-$(id -nu "${PKEXEC_UID:-0}")}
+[[ $user != root ]] || { echo 'Run through sudo or pkexec from your own account' >&2; exit 2; }
+uid=$(id -u "$user")
+[[ $EUID == 0 ]] || { echo 'Use sudo or pkexec' >&2; exit 2; }
+
+conf=${VPN_NETNS_CONF:-/etc/vpn-netns.conf}
+[[ -f $conf && $(stat -c %u "$conf") == 0 && $(( 0$(stat -c %a "$conf") & 022 )) == 0 ]] ||
+    { echo "$conf must exist, be owned by root and not be group- or world-writable" >&2; exit 1; }
+# shellcheck source=vpn-netns.conf.example
+source "$conf"
+: "${VPN_CLIENT_DEB:?set in $conf}" "${VPN_CLIENT_SHA256:?set in $conf}" "${VPN_GATEWAY_HOST:?set in $conf}"
+
+local_session() {
+    session=$(loginctl show-user "$user" -p Display --value)
+    [[ -n $session ]] || return 1
+    for prop in Name=$user Active=yes Remote=no LockedHint=no Seat=seat0 Type=wayland; do
+        [[ $(loginctl show-session "$session" -p "${prop%=*}") == "$prop" ]] || return 1
+    done
+    loginctl show-session "$session" -p Name -p Active -p Remote -p Type -p TTY -p Seat
+}
+
+# The client falls back to renaming /etc/resolv.conf when NetworkManager can't set the tunnel's
+# DNS. A file bind mount can't be renamed. Keep the host's /etc as a read-only lower layer and
+# reattach the private NetworkManager directory (overlayfs doesn't copy submounts).
+private_dns() {
+    [[ /proc/self/ns/net -ef /run/netns/vpn && ! /proc/self/ns/mnt -ef /proc/1/ns/mnt ]]
+    [[ $(stat -f -c %T /etc/NetworkManager) == tmpfs ]]
+    [[ $(findmnt -n -o FSTYPE -M /run/systemd/resolve) == tmpfs ]]
+    cd /run/vpn-netns
+    mkdir -m 700 dns
+    mount -t tmpfs -o mode=0700,nosuid,nodev tmpfs dns
+    cd dns
+    mkdir -m 700 work nm
+    mkdir -m 755 upper
+    mount --bind /etc/NetworkManager nm
+    mount -t overlay overlay -o "lowerdir=/etc,upperdir=$PWD/upper,workdir=$PWD/work,nodev,nosuid" /etc
+    mount --bind nm /etc/NetworkManager
+    umount nm
+    rmdir nm
+    [[ $(stat -f -c %T /etc) == overlayfs ]]
+    [[ $(stat -f -c %T /etc/NetworkManager) == tmpfs ]]
+    cd /run/vpn-netns
+}
+
+# This function only runs in the transient service's private network and mounts.
+serve() {
+    set -euo pipefail
+    export PATH=/usr/bin:/bin LC_ALL=C
+    cd /run/vpn-netns
+    [[ /proc/self/ns/net -ef /run/netns/vpn && ! /proc/self/ns/net -ef /proc/1/ns/net ]]
+    for dir in /opt /etc/NetworkManager /run/NetworkManager /var/lib/NetworkManager /run/dbus /run/systemd/resolve; do
+        [[ $(findmnt -n -o FSTYPE -M "$dir") == tmpfs ]]
+    done
+    [[ $(realpath /etc/resolv.conf) == /run/systemd/resolve/stub-resolv.conf ]]
+    touch /run/systemd/resolve/stub-resolv.conf
+    private_dns
+    bsdtar -xOf client.deb data.tar.xz | bsdtar -xf - -C / ./opt/cisco
+    # Use the vendor's own dependency, policy and manifest setup, not its host service installation.
+    bsdtar -xOf client.deb control.tar.xz | bsdtar -xOf - ./postinst | sed '/^# Enable Agent service/,$d' | /bin/sh
+    mkdir -p /etc/NetworkManager/{conf.d,system-connections}
+    printf '%s\n' '[main]' 'dns=default' 'rc-manager=file' 'systemd-resolved=false' 'no-auto-default=*' > /etc/NetworkManager/NetworkManager.conf
+    # No D-Bus service activation from the host's service directories.
+    sed -e '/<standard_system_servicedirs\/>/d' -e 's|>system.d<|>/usr/share/dbus-1/system.d<|' /usr/share/dbus-1/system.conf > bus.conf
+    dbus-daemon --config-file="$PWD/bus.conf" --nofork --nopidfile &
+    for _ in {1..50}; do [[ ! -S /run/dbus/system_bus_socket ]] || break; sleep .1; done
+    [[ -S /run/dbus/system_bus_socket ]]
+    ip link set lo up
+    NetworkManager --no-daemon --system-config-dir=/etc/NetworkManager/conf.d &
+    for _ in {1..50}; do nmcli -t general status >/dev/null 2>&1 && break; sleep .1; done
+    nmcli con add type ethernet ifname vpn0 con-name uplink ipv4.method auto ipv6.method disabled
+    nmcli -w 25 con up uplink
+    grep -q '^nameserver ' /etc/resolv.conf
+    # The uplink must resolve the VPN gateway before the tunnel exists.
+    getent ahostsv4 "$VPN_GATEWAY_HOST" >/dev/null
+    /opt/cisco/secureclient/bin/vpnagentd -execv_instance &
+    wait -n
+    exit 1
+}
+
+inside() {
+    local pid
+    pid=$(systemctl show "$unit" -p MainPID --value)
+    [[ $pid -gt 1 && /proc/$pid/ns/net -ef /run/netns/$ns && ! /proc/$pid/ns/net -ef /proc/self/ns/net ]] || return 1
+    nsenter -t "$pid" -m -n -- "$@"
+}
+
+status() {
+    echo 'Host:'
+    ip -4 route show default
+    nmcli -t -f DEVICE,STATE device status
+    echo 'Namespace:'
+    inside ip -4 route
+    inside nmcli -f GENERAL.DEVICE,GENERAL.STATE,IP4.DNS device show "$peer"
+    inside grep '^nameserver ' /etc/resolv.conf
+    inside setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups --reset-env "$client/bin/vpn" -s state 2>&1 | grep -E 'Cisco Secure Client \(version|>> (state|notice|error):'
+}
+
+down() {
+    [[ -f $run/owned ]] || { echo 'No namespace owned by this launcher' >&2; return 1; }
+    systemctl stop "$unit" 2>/dev/null || :
+    ip netns delete "$ns"
+    rm -f "$run"/{owned,bus.conf,client.deb}
+    if [[ -d $run/dns ]]; then rmdir "$run/dns"; fi
+    rmdir "$run"
+}
+
+case ${1:-} in
+    up)
+        local_session || { echo 'No unlocked local Wayland session' >&2; exit 1; }
+        [[ ! -e $run && ! -e /run/netns/$ns && -c /dev/net/tun && ! -e /run/vpnagentd.pid ]]
+        systemctl is-active -q systemd-networkd
+        ! systemctl is-active -q "$unit" || exit 1
+        [[ ! -e /sys/class/net/$link ]]
+        mkdir -m 700 "$run"
+        cd "$run"
+        echo "$VPN_CLIENT_SHA256  $VPN_CLIENT_DEB" | sha256sum -c -
+        install -m 600 "$VPN_CLIENT_DEB" client.deb
+        ip netns add "$ns"
+        touch owned
+        trap 'down' EXIT
+        ip link add "$link" type veth peer name "$peer" netns "$ns"
+        ip link set "$link" up
+        systemd-run --unit="$unit" --collect -p NetworkNamespacePath=/run/netns/$ns \
+            -p ProtectSystem=full -p PrivateTmp=yes -p ProtectHostname=yes \
+            -p 'TemporaryFileSystem=/opt /etc/NetworkManager /run/NetworkManager /var/lib/NetworkManager /run/dbus /run/systemd/resolve' \
+            -p TimeoutStopSec=5s --expand-environment=no --setenv="VPN_GATEWAY_HOST=$VPN_GATEWAY_HOST" \
+            /usr/bin/bash -c "$(declare -f private_dns serve); serve"
+        for _ in {1..80}; do
+            systemctl is-active -q "$unit" || break
+            if inside test -x "$client/bin/vpn" && inside ip -4 route show default | grep -q "dev $peer" &&
+               inside setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups --reset-env timeout 3 "$client/bin/vpn" -s state 2>&1 | grep -F 'Ready to connect' >/dev/null; then
+                status
+                trap - EXIT
+                exit 0
+            fi
+            sleep .5
+        done
+        journalctl -u "$unit" -n 24 --no-pager
+        exit 1
+        ;;
+    ui)
+        local_session || exit 1
+        [[ ${2:-} =~ ^wayland-[0-9]+$ && -S /run/user/$uid/$2 ]]
+        inside setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups --reset-env \
+            env XDG_RUNTIME_DIR="/run/user/$uid" WAYLAND_DISPLAY="$2" XDG_SESSION_ID="$session" \
+            GDK_BACKEND=wayland DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$client/bin/vpnui"
+        ;;
+    status) status ;;
+    down) down ;;
+    *) echo 'Usage: vpn-netns up|ui WAYLAND_DISPLAY|status|down' >&2; exit 2 ;;
+esac

@@ -1,0 +1,93 @@
+#!/usr/bin/bash
+# passt inside the VPN namespace: a guest NIC on its socket reaches the tunnel.
+# up: start passt; down: stop it; restart; probe: test the namespace itself;
+# trial: a throwaway passt that prints what it would offer a guest; log: recent passt output.
+# Run as root through sudo or pkexec: vpn-passt up|down|restart|probe|trial|log [LINES]
+set -euo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+unit=vpn-passt.service
+netns_unit=vpn-netns.service
+user=${SUDO_USER:-$(id -nu "${PKEXEC_UID:-0}")}
+[[ $user != root ]] || { echo 'Run through sudo or pkexec from your own account' >&2; exit 2; }
+[[ $EUID == 0 ]] || { echo 'Use sudo or pkexec' >&2; exit 2; }
+uid=$(id -u "$user")
+gid=$(id -g "$user")
+sock=/run/user/$uid/vpn-passt.sock
+
+conf=${VPN_NETNS_CONF:-/etc/vpn-netns.conf}
+[[ -f $conf && $(stat -c %u "$conf") == 0 && $(( 0$(stat -c %a "$conf") & 022 )) == 0 ]] ||
+    { echo "$conf must exist, be owned by root and not be group- or world-writable" >&2; exit 1; }
+# shellcheck source=vpn-netns.conf.example
+source "$conf"
+tun=${VPN_TUNNEL_DEV:-cscotun0}
+target=${VPN_TEST_HOST:-}
+
+pid=$(systemctl show "$netns_unit" -p MainPID --value)
+[[ $pid -gt 1 && /proc/$pid/ns/net -ef /run/netns/vpn && ! /proc/$pid/ns/net -ef /proc/self/ns/net ]] ||
+    { echo "$netns_unit is not running in the vpn namespace" >&2; exit 1; }
+
+inside() {
+    nsenter -t "$pid" -m -n -- setpriv --reuid="$uid" --regid="$gid" --init-groups --reset-env "$@"
+}
+
+# A point-to-point tunnel device has no gateway, so passt can't offer DHCP from it alone and
+# silently answers no request. Give the guest the tunnel's own address and a made-up on-link
+# gateway; traffic still leaves through the namespace's routes (the tunnel).
+passt_args() {
+    local cidr
+    cidr=$(inside ip -4 -o addr show dev "$tun" | awk '{print $4; exit}')
+    [[ -n $cidr ]] || { echo "$tun has no IPv4 address; is the VPN connected?" >&2; return 1; }
+    python3 - "$cidr" <<'PY'
+import ipaddress, sys
+nic = ipaddress.ip_interface(sys.argv[1])
+gateway = nic.network.network_address + 1
+if gateway == nic.ip:
+    gateway += 1
+print(f'--address {nic.ip} --netmask {nic.netmask} --gateway {gateway}')
+PY
+}
+
+case ${1:-} in
+    up)
+        ! systemctl is-active -q "$unit" || { echo "$unit is already running" >&2; exit 1; }
+        read -ra addressing <<< "$(passt_args)"
+        rm -f "$sock"
+        systemd-run --unit="$unit" --collect -p TimeoutStopSec=5s --expand-environment=no \
+            /usr/bin/nsenter -t "$pid" -m -n -- /usr/bin/setpriv --reuid="$uid" --regid="$gid" \
+            --init-groups --reset-env /usr/bin/passt --foreground --debug --ipv4-only \
+            "${addressing[@]}" --socket "$sock"
+        for _ in {1..40}; do [[ -S $sock ]] && break; sleep .1; done
+        [[ -S $sock ]] || { journalctl -u "$unit" -n 20 --no-pager; exit 1; }
+        ls -l "$sock"
+        ;;
+    down)
+        systemctl stop "$unit" 2>/dev/null || :
+        rm -f "$sock"
+        ;;
+    restart)
+        "$0" down
+        exec "$0" up
+        ;;
+    probe)
+        [[ -n $target ]] || { echo "Set VPN_TEST_HOST in $conf to a name that only the tunnel's DNS resolves" >&2; exit 1; }
+        echo 'Resolver in the namespace:'
+        inside grep '^nameserver ' /etc/resolv.conf
+        echo "Resolve $target:"
+        inside getent ahostsv4 "$target" | head -3
+        echo "HTTPS to $target:"
+        inside curl -sk --max-time 10 -o /dev/null -w 'http=%{http_code} ip=%{remote_ip} connect=%{time_connect}s\n' "https://$target/"
+        ;;
+    trial)
+        lab=/run/user/$uid/vpn-passt-trial
+        read -ra addressing <<< "$(passt_args)"
+        rm -f "$lab.sock" "$lab.log"
+        inside timeout 4 /usr/bin/passt --foreground --debug --ipv4-only "${addressing[@]}" \
+            --socket "$lab.sock" --log-file "$lab.log" || :
+        cat "$lab.log"
+        rm -f "$lab.sock" "$lab.log"
+        ;;
+    log)
+        journalctl -u "$unit" -n "${2:-40}" --no-pager
+        ;;
+    *) echo 'Usage: vpn-passt up|down|restart|probe|trial|log [LINES]' >&2; exit 2 ;;
+esac

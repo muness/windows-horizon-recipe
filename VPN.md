@@ -1,0 +1,97 @@
+# Keep a full-tunnel VPN off the guest
+
+Some Horizon deployments require a VPN first. If that VPN is **full tunnel**, connecting it inside the Windows guest routes every connection of that guest through it. Then a second VDI, a meeting plugin or anything else that needs the plain internet stops working, and so do connections the VPN's policy doesn't allow.
+
+This page describes another arrangement: run the VPN client **on the Linux host, in its own network namespace**, and give the guest a **second network card** that reaches only that namespace. The guest decides per destination what uses which card. The host's own networking is untouched.
+
+```mermaid
+flowchart LR
+  subgraph guest[Windows guest]
+    A[NIC 1: ordinary adapter<br/>default route]
+    B[NIC 2: VPN adapter<br/>private ranges, VPN DNS]
+  end
+  A --> U[QEMU user network] --> Internet
+  B --> P[passt] --> T[VPN client's tunnel]
+  subgraph ns[host network namespace]
+    P
+    T
+  end
+  T --> Corp[Corporate network]
+```
+
+`examples/vpn-netns/` has reference scripts for Cisco Secure Client. They are examples, not part of the recipe's tooling.
+
+## Status
+
+What was run on the author's machine (Apple M2 Max, Linux with systemd-networkd and a user-session libvirt, QEMU 11.x, Windows 11 ARM64 guest, Cisco Secure Client 5.1 arm64):
+
+- The client ran in the namespace and connected. Inside the namespace, the VPN's DNS resolved an internal name and an HTTPS request to it succeeded.
+- passt in the namespace served a Windows guest as its **only** NIC: DHCP, DNS through the tunnel and TCP connections all worked, and Horizon Client in the guest reached its connection server.
+
+Not yet run: the **two-NIC** variant that `start-with-vpn-nic` builds (only its generated QEMU arguments were checked), `reconnect-ms`, and `guest-routes.example.ps1`. The generic scripts in `examples/` are mechanical renames of the working originals; they were syntax-checked but not run as renamed. Treat all of it as a starting point.
+
+**Caution.** Check your VPN administrator's rules first. Running the client on a different OS than the one your Horizon session uses can conflict with device-posture checks, supported-platform lists or acceptable-use terms. The vendor's Linux package is proprietary: take it from your administrator and keep it out of Git.
+
+## 1. Run the client in a network namespace
+
+Needs: `systemd-networkd` on the host, `/dev/net/tun`, root for setup, and the vendor's Linux package.
+
+- **Namespace and uplink.** A veth pair. The host end is named `ve-*`, so systemd's stock `80-container-ve.network` gives it a DHCP server and masquerading. A NetworkManager instance inside the namespace takes DHCP from it, which gives the client a normal uplink.
+- **Start the client from a transient system service** with `NetworkNamespacePath=` pointing at the namespace, so its network is the namespace's and its stop is a normal `systemctl stop`.
+- **Keep the client off the host's files.** The service gets private tmpfs mounts for `/opt`, `/etc/NetworkManager`, `/run/NetworkManager`, `/var/lib/NetworkManager`, `/run/dbus` and `/run/systemd/resolve`. The client package is unpacked into the private `/opt`, and its own `postinst` (minus the service install) is run there. A private D-Bus daemon serves NetworkManager.
+- **DNS.** When NetworkManager can't set the tunnel's DNS, the Cisco client renames `/etc/resolv.conf`. A bind-mounted file can't be renamed, so `/etc` becomes an overlay (host `/etc` read-only below, a tmpfs above) with the private NetworkManager directory re-attached on top.
+- **Sign-in window.** Run the client's UI inside the namespace with `nsenter -m -n` and give it your Wayland socket. The client needs a local graphical session to authenticate.
+- **Check before connecting.** The namespace should resolve the VPN gateway's name through its uplink *before* the tunnel exists. After connecting, expect a tunnel device (Cisco: `cscotun0`) and DNS servers from the VPN in the namespace's `/etc/resolv.conf`.
+
+## 2. Reach the namespace with passt
+
+[passt](https://passt.top/) turns a socket from QEMU into ordinary host sockets, so no privileges or routes are needed on the host. Start it **inside the namespace** (same `nsenter -m -n`, run as your user) and QEMU connects to its Unix socket.
+
+One thing broke it silently. passt copies the guest's address and gateway from the interface that carries the namespace's first default route. A point-to-point tunnel device has **no gateway**, so passt had nothing to offer and **never answered DHCP**; Windows saw "Unidentified network" and a link-local address. Starting it with explicit addressing fixed it:
+
+```sh
+passt --foreground --ipv4-only \
+  --address <tunnel address> --netmask <tunnel mask> --gateway <any unused on-link address> \
+  --socket /run/user/$UID/vpn-passt.sock
+```
+
+The gateway can be made up; passt answers for it and everything leaves through the namespace's routes. `vpn-passt trial` starts a throwaway passt and prints what it would offer. The startup log should contain a `DHCP:` block with an address, mask and router. If it has none, a guest will never get a lease.
+
+## 3. Give the guest a second NIC
+
+Use QEMU's `stream` netdev, client side:
+
+```json
+{"type":"stream","id":"vpnnet","server":false,"reconnect-ms":1000,
+ "addr":{"type":"unix","path":"/run/user/1000/vpn-passt.sock"}}
+```
+
+Things that mattered:
+
+- **A running guest has no free PCIe hotplug slot** (the recipe's three root ports are full). Adding or changing a NIC means powering off and starting again. A Windows restart keeps the same QEMU process and doesn't count.
+- **Add a root port** for the new NIC in the one-boot definition rather than reusing one.
+- **Use JSON syntax for both new options.** A legacy `-device virtio-net-pci,...,bus=pci.1` failed with "Bus 'pci.1' not found" although libvirt's own JSON root port came earlier on the command line; the same device in JSON worked. The cause wasn't investigated.
+- **`reconnect-ms`** is meant to let the NIC rejoin after passt restarts. Without it a restart of passt leaves a running guest's NIC disconnected for good. This option has not been tried yet.
+- **Keep the saved definition untouched.** `start-with-vpn-nic` builds the extra devices into a one-boot `virsh create` definition, as `tools/start-domain` does for detached devices, so a normal start has only the ordinary NIC.
+- **A distinct MAC** for the second NIC. Windows keeps one adapter per MAC, so the first NIC stays the same adapter it was.
+
+## 4. Decide in the guest what uses which NIC
+
+Both adapters get a default route by DHCP. Make the choice explicit (`guest-routes.example.ps1` does this):
+
+- Give the VPN adapter a high interface metric so it never wins the default route.
+- Add persistent routes for the private ranges you need through the VPN adapter's gateway. Private ranges work well: the first NIC's own network (`10.0.2.0/24` for QEMU's user network) is more specific and stays on-link.
+- Add an NRPT rule so the VPN's DNS suffix resolves through the VPN's resolvers, and everything else through the ordinary adapter. The resolvers are in the VPN adapter's DHCP lease.
+
+Which ranges the VPN really serves depends on your deployment. Start broad (RFC 1918) and narrow it once you know.
+
+## Pitfalls seen
+
+- **"Function not implemented" from libvirt.** After a long-running session, `virsh` failed on lock and token files with that error, and starting a guest failed. Restarting the session's `virtqemud` with no guests running fixed it. The daemon had a seccomp filter. The cause was not established.
+- **`virsh shutdown` can be ignored.** Windows didn't react to the ACPI request for four minutes. Shutting down from inside Windows worked.
+- **Display size after a one-off launch.** The guest came back at its default size. Running `tools/fit-vnc-window WIDTHxHEIGHT unix:$XDG_RUNTIME_DIR/DOMAIN-gpu.sock` set it again. The tray's *Fit to window* probably doesn't refit a viewer window it already fitted; not tested.
+- **QEMU's `screendump` failed** to create files with "Function not implemented" in the same session, so no screenshots were available from QEMU while it was in that state.
+
+## Other VPN clients
+
+The pattern is client-neutral: anything that runs in a Linux network namespace and creates a tunnel device can sit where Cisco Secure Client sits. WireGuard and OpenConnect need far less than the Cisco client (no private mounts or D-Bus; a `wg` interface moved into the namespace is enough). Keep steps 2 to 4 the same; for step 2, use whatever the tunnel device is called.
