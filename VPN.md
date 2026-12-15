@@ -28,7 +28,7 @@ What was run on the author's machine (Apple M2 Max, Linux with systemd-networkd 
 - The client ran in the namespace and connected. Inside the namespace, the VPN's DNS resolved an internal name and an HTTPS request to it succeeded.
 - passt in the namespace served a Windows guest as its **only** NIC: DHCP, DNS through the tunnel and TCP connections all worked, and Horizon Client in the guest reached its connection server.
 
-The **two-NIC** variant also ran, using the author's equivalent of `start-with-vpn-nic` and the routes example (this recipe's generic copies are mechanical renames that were syntax-checked, not run as renamed). With the default route kept on the ordinary adapter and an NRPT rule for the VPN's DNS suffix, an internal name resolved through the VPN's DNS and a TCP connection to its HTTPS port succeeded from the VPN adapter. Without those two settings Windows queried both resolvers. In a capture, one lookup under the VPN's domain (a domain-controller SRV query) got an empty success from the ordinary resolver and records from the VPN's; Horizon Client reported a resolution error in that state, though its own lookup was not captured.
+The **two-NIC** variant also ran, using the author's earlier start script (the logic is now `tools/start-domain`, covered by unit tests but not yet run through the tray's Start) and the routes example (this recipe's generic copies of the namespace scripts are mechanical renames that were syntax-checked, not run as renamed). With the default route kept on the ordinary adapter and an NRPT rule for the VPN's DNS suffix, an internal name resolved through the VPN's DNS and a TCP connection to its HTTPS port succeeded from the VPN adapter. Without those two settings Windows queried both resolvers. In a capture, one lookup under the VPN's domain (a domain-controller SRV query) got an empty success from the ordinary resolver and records from the VPN's; Horizon Client reported a resolution error in that state, though its own lookup was not captured.
 
 Not yet run: `reconnect-ms` after a passt restart. Treat all of it as a starting point.
 
@@ -74,7 +74,7 @@ Things that mattered:
 - **Add a root port** for the new NIC in the one-boot definition rather than reusing one.
 - **Use JSON syntax for both new options.** A legacy `-device virtio-net-pci,...,bus=pci.1` failed with "Bus 'pci.1' not found" although libvirt's own JSON root port came earlier on the command line; the same device in JSON worked. The cause wasn't investigated.
 - **`reconnect-ms`** is meant to let the NIC rejoin after passt restarts. Without it a restart of passt leaves a running guest's NIC disconnected for good. This option has not been tried yet.
-- **Keep the saved definition untouched.** `start-with-vpn-nic` builds the extra devices into a one-boot `virsh create` definition, as `tools/start-domain` does for detached devices, so a normal start has only the ordinary NIC.
+- **Keep the saved definition untouched.** Set `vpn_socket = "/run/user/{uid}/vpn-passt.sock"` in the profile. `tools/start-domain` (what the tray's Start and `./recipe open` run) then builds the extra devices into a one-boot `virsh create` definition, as it does for detached devices, so the saved definition has only the ordinary NIC. If the socket doesn't exist yet it starts without the NIC and says so in its notes.
 - **A distinct MAC** for the second NIC. Windows keeps one adapter per MAC, so the first NIC stays the same adapter it was.
 
 ## 4. Decide in the guest what uses which NIC

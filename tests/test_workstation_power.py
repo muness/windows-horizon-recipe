@@ -71,7 +71,8 @@ class Worker(unittest.TestCase):
             message = self.action("restart")
         self.assertIn("Camera unavailable", message)
         self.assertEqual([c.args[0] for c in self.run.call_args_list],
-                         [[*power.VIRSH, "shutdown", IDENTITY], [power.TOOLS / "start-domain", IDENTITY]])
+                         [[*power.VIRSH, "shutdown", IDENTITY],
+                          [power.TOOLS / "start-domain", IDENTITY, "--profile", str(self.profile)]])
 
     def test_unsuccessful_boot_not_reported_as_running(self):
         with patch.object(power, "state_of", side_effect=["shut off", "shut off"]):

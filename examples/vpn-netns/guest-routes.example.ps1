@@ -1,8 +1,9 @@
 # Example, untested as a whole: run once in an elevated PowerShell inside the Windows guest,
-# after booting with start-with-vpn-nic. Adjust the values below for your VPN.
+# after booting with vpn_socket set in the profile. Adjust the values below for your VPN.
 #
 # The ordinary adapter (first NIC) keeps the default route. The VPN adapter (second NIC, the
-# MAC start-with-vpn-nic printed) carries only the private ranges and the VPN's DNS namespace.
+# MAC printed in start-domain's notes: the first NIC's MAC plus one) carries only the private
+# ranges and the VPN's DNS namespace.
 $VpnMac     = '52-54-00-00-00-02'                      # the second NIC, with dashes
 $Prefixes   = '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'   # reached through the VPN
 $DnsSuffix  = '.corp.example'                          # names under it resolve through VPN DNS
@@ -10,7 +11,7 @@ $DnsServers = '192.0.2.53', '192.0.2.54'               # the VPN's resolvers (se
 
 $ErrorActionPreference = 'Stop'
 $adapter = Get-NetAdapter | Where-Object MacAddress -eq $VpnMac
-if (-not $adapter) { throw "No adapter with MAC $VpnMac; boot with start-with-vpn-nic." }
+if (-not $adapter) { throw "No adapter with MAC $VpnMac; boot with vpn_socket set in the profile." }
 if ($adapter.Name -ne 'VPN') { Rename-NetAdapter -Name $adapter.Name -NewName 'VPN' }
 
 # Never let the VPN adapter win the default route; its DHCP router still serves the routes below.

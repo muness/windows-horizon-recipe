@@ -34,10 +34,12 @@ keep_support_media = false
 # Optional CPU affinity. Choose IDs from this host's lscpu output.
 cpu_set = ""
 
-# Optional: start the VM with your own command instead of tools/start-domain, for example to add
-# a VPN NIC (examples/vpn-netns/start-with-vpn-nic). {domain} is replaced by the VM's UUID. The
-# command must print any notes on stderr and leave the VM running.
-# start_command = ["/path/to/start-with-vpn-nic", "{domain}"]
+# Optional: attach a second NIC, on a passt socket that reaches a VPN client running on the
+# host (see VPN.md). Added for each boot only; skipped with a note if the socket doesn't exist.
+# vpn_socket = "/run/user/{uid}/vpn-passt.sock"
+# Optional: forward this host loopback port to the guest's SSH on the first NIC at every start
+# (see MANAGEMENT.md).
+# management_ssh_port = 2222
 
 # Optional: buttons in the controls window, for a host-side VPN client, status checks or any
 # tool. The arguments are a list, never a shell string; {wayland_display} and {domain} are

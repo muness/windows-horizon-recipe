@@ -97,7 +97,8 @@ class TrayLifetime(unittest.TestCase):
             self.assertEqual(args[0], 'systemd-run')
             self.assertIn('--user', args)
             self.assertIn('--scope', args)
-            self.assertEqual(args[args.index('--') + 1:], [ROOT / 'tools/start-domain', 'test-vm'])
+            self.assertEqual(args[args.index('--') + 1:],
+                             [ROOT / 'tools/start-domain', 'test-vm', '--profile', str(self.profile.resolve())])
 
 
 if __name__ == '__main__':

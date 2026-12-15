@@ -173,7 +173,7 @@ def main():
         # The desktop launcher may itself belong to a short-lived service.
         # Give an auto-spawned session daemon a scope independent of that caller.
         subprocess.run(['systemd-run', '--user', '--scope', '--collect', '--quiet', '--',
-                        ROOT / 'tools/start-domain', domain], check=True)
+                        ROOT / 'tools/start-domain', domain, '--profile', str(Path(a.profile).resolve())], check=True)
     if a.action == 'prepare':
         directory = Path(path(cfg['directory']))
         for key in ('emulator', 'firmware', 'vars_template', 'windows_iso', 'drivers_iso'):

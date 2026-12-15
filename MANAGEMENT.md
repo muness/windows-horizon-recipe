@@ -22,7 +22,7 @@ Reference scripts are in `examples/guest-management/`.
    powershell -NoProfile -ep bypass -f D:\guest-ssh-bootstrap.example.ps1
    ```
    The script installs OpenSSH Server (a Windows Update download), writes the key, sets the firewall rule and starts the service.
-4. On the host, forward the port. This lives in the QEMU process, so repeat it after every start:
+4. Set `management_ssh_port = 2222` in the profile. `tools/start-domain` then forwards that host loopback port to guest port 22 at every start. The forward lives in the QEMU process, so it is added after each start; for a guest that is already running, add it once by hand:
    ```sh
    virsh -c qemu:///session qemu-monitor-command DOMAIN --hmp 'hostfwd_add hostnet0 tcp:127.0.0.1:2222-:22'
    ```

@@ -1,10 +1,20 @@
 #!/usr/bin/python3
-"""Start from the installed definition, with one-boot fallbacks for detached devices."""
+"""Start from the installed definition, with one-boot fallbacks for detached devices.
+
+With a profile (--profile) it also applies two optional features for this boot only:
+  vpn_socket           a second NIC on a passt socket (see VPN.md); skipped with a note if
+                       the socket does not exist yet
+  management_ssh_port  forward host 127.0.0.1:PORT to guest port 22 on the first NIC
+                       (see MANAGEMENT.md)
+The saved libvirt definition is never edited.
+"""
+import argparse
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import xml.etree.ElementTree as ET
 
 Q = '{http://libvirt.org/schemas/domain/qemu/1.0}'
@@ -42,24 +52,103 @@ def temporary_devices(root):
     return changes
 
 
-def start(domain):
+def next_mac(mac):
+    octets = mac.split(':')
+    octets[-1] = f'{(int(octets[-1], 16) + 1) % 256:02x}'
+    return ':'.join(octets)
+
+
+def vpn_nic(root, cfg):
+    """Add a second NIC on the profile's vpn_socket. Returns (changed, note)."""
+    socket_path = cfg.get('vpn_socket')
+    if not socket_path:
+        return False, None
+    socket_path = os.path.expanduser(socket_path.replace('{uid}', str(os.getuid())))
+    if not os.path.exists(socket_path):
+        return False, f'VPN NIC not attached: {socket_path} is missing (start the VPN bridge, then restart the VM)'
+    devices = root.find('devices')
+    nics = devices.findall('interface')
+    if len(nics) != 1 or nics[0].get('type') != 'user':
+        raise ValueError('vpn_socket needs exactly one user-mode NIC in the saved definition')
+
+    # A new PCIe root port on the next function of the existing root-port slot: a running
+    # guest has no free hotplug slot, so the NIC can only be added at boot.
+    ports = [c for c in devices.findall('controller')
+             if c.get('type') == 'pci' and c.get('model') == 'pcie-root-port']
+    slot = ports[0].find('address').get('slot')
+    function = len([c for c in ports if c.find('address').get('slot') == slot])
+    if function > 7:
+        raise ValueError('No free function on the root-port slot for the VPN NIC')
+    index = max(int(c.get('index')) for c in ports) + 1
+    chassis = max(int(c.find('target').get('chassis')) for c in ports) + 1
+    port = max(int(c.find('target').get('port'), 16) for c in ports) + 1
+    controller = ET.Element('controller', type='pci', index=str(index), model='pcie-root-port')
+    ET.SubElement(controller, 'model', name='pcie-root-port')
+    ET.SubElement(controller, 'target', chassis=str(chassis), port=hex(port))
+    ET.SubElement(controller, 'address', type='pci', domain='0x0000', bus='0x00',
+                  slot=slot, function=hex(function))
+    devices.insert(list(devices).index(ports[-1]) + 1, controller)
+
+    # Windows keeps one adapter per MAC: the first NIC stays exactly as it was.
+    mac = next_mac(nics[0].find('mac').get('address'))
+    # JSON syntax like libvirt's own devices. A legacy-syntax -device with bus=pci.N failed
+    # with "Bus 'pci.N' not found"; the same device in JSON worked.
+    # reconnect-ms lets the NIC rejoin after passt restarts instead of staying disconnected.
+    netdev = {'type': 'stream', 'id': 'vpnnet', 'server': False, 'reconnect-ms': 1000,
+              'addr': {'type': 'unix', 'path': socket_path}}
+    nic = {'driver': 'virtio-net-pci', 'netdev': 'vpnnet', 'mac': mac, 'bus': f'pci.{index}', 'addr': '0x0'}
+    cmd = root.find(Q + 'commandline')
+    for value in ('-netdev', json.dumps(netdev), '-device', json.dumps(nic)):
+        ET.SubElement(cmd, Q + 'arg', value=value)
+    return True, f'VPN NIC {mac} on {socket_path}'
+
+
+def forward_ssh(domain, cfg):
+    port = cfg.get('management_ssh_port')
+    if not port:
+        return
+    if not (isinstance(port, int) and 1024 <= port <= 65535):
+        print('management_ssh_port must be a port from 1024 to 65535', file=sys.stderr)
+        return
+    # The forward lives in the QEMU process, so it is added after every start.
+    result = subprocess.run([*V, 'qemu-monitor-command', domain, '--hmp',
+                             f'hostfwd_add hostnet0 tcp:127.0.0.1:{port}-:22'],
+                            capture_output=True, text=True)
+    if result.returncode or result.stdout.strip():
+        print('SSH forward not added: ' + (result.stderr or result.stdout).strip(), file=sys.stderr)
+
+
+def start(domain, cfg=None):
+    cfg = cfg or {}
     state = subprocess.check_output([*V, 'domstate', domain], text=True, env={**os.environ,'LC_ALL':'C'}).strip()
     if state == 'paused':
         subprocess.run([*V, 'resume', domain], check=True)
     elif state == 'shut off':
         root = ET.fromstring(subprocess.check_output([*V, 'dumpxml', '--inactive', domain]))
-        changes = temporary_devices(root)
-        if changes:
+        notes = temporary_devices(root)
+        modified = bool(notes)
+        vpn_changed, vpn_note = vpn_nic(root, cfg)
+        modified = modified or vpn_changed
+        if vpn_note:
+            notes.append(vpn_note)
+        if modified:
             with tempfile.NamedTemporaryFile(suffix='.xml') as f:
                 ET.ElementTree(root).write(f, encoding='utf-8')
                 f.flush()
                 subprocess.run([*V, 'create', '--validate', f.name], check=True)
-            print('; '.join(changes), file=sys.stderr)
         else:
             subprocess.run([*V, 'start', domain], check=True)
+        if notes:
+            print('; '.join(notes), file=sys.stderr)
+        forward_ssh(domain, cfg)
     elif state != 'running':
         raise SystemExit(f'{domain}: {state}')
 
 
 if __name__ == '__main__':
-    start(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('domain')
+    parser.add_argument('--profile')
+    args = parser.parse_args()
+    profile = tomllib.load(open(args.profile, 'rb')) if args.profile else {}
+    start(args.domain, profile)
