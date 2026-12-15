@@ -77,8 +77,16 @@ def perform(action, profile, domain, expected_uuid):
             run([*VIRSH, "resume", identity])
             note = ""
         else:
-            # Shares the recipe's one-boot detached-device fallbacks; no viewer.
-            note = run([TOOLS / "start-domain", identity], timeout=60).stderr.strip()
+            # Shares the recipe's one-boot detached-device fallbacks; no viewer. A profile that
+            # needs a different start (an extra NIC, say) sets start_command; {domain} is the UUID.
+            command = cfg.get("start_command")
+            if command is None:
+                argv = [TOOLS / "start-domain", identity]
+            elif isinstance(command, list) and command and all(isinstance(a, str) for a in command):
+                argv = [a.replace("{domain}", identity) for a in command]
+            else:
+                raise ValueError("start_command in the profile must be a list of arguments")
+            note = run(argv, timeout=60).stderr.strip()
         state = state_of(domain, identity)
         if state != "running":
             raise ValueError(f"VM reported {state} after {action}")

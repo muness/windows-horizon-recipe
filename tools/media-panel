@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
+from workstation_actions import Actions
 from workstation_controls import Audio, Display
 from workstation_diagnostics import Diagnostics
 from workstation_power import Power
@@ -233,6 +234,8 @@ def main(profile):
     display = Display(box, domain, Path(__file__).with_name("fit-vnc-window"), bus, saved.parent / "tray-resolution")
     diag_page = page("Diagnostics")
     diagnostics = Diagnostics(diag_page, profile, cfg)
+    if cfg.get("actions"):
+        Actions(page(cfg.get("actions_tab", "Tools")), cfg, status.set_text)
 
     def refresh_live():
         state = audio.vm_state

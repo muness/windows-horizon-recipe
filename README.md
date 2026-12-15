@@ -35,7 +35,7 @@ For microphone and speaker routing, raw camera setup, BlurCam installation, live
 
 After preparing and defining the VM, run `./recipe tray --profile profile.toml` from your graphical session. The tray needs a StatusNotifier host, system Python with dbus-python, PyGObject and GTK 3, plus `pw-dump` (PipeWire), `pactl` (PipeWire-Pulse), `udevadm`, `v4l2-ctl` and `notify-send`. Run `./recipe install-desktop --profile profile.toml` to install the per-client application launcher and start the tray on future desktop logins. Opening the controls does not start Windows. Keep the checkout and profile at their installed paths. Use one tray per domain.
 
-Click the tray icon to start or open Windows. Right-click **Camera, sound and display** to open the panel.
+Click the tray icon to start or open Windows. Right-click **Camera, sound and display** to open the panel. The profile can add a tab of buttons to that panel (`actions`, for a host-side VPN client and its status checks, say) and replace the start command (`start_command`, to add a VPN NIC); see `profile.example.toml` and [VPN.md](VPN.md).
 
 The power controls show the VM state. **Start** boots without opening a viewer; click the tray icon when you want the desktop. **Shut Down** asks Windows to shut down gracefully. **Restart** shuts Windows down and starts it again, so saved device changes take effect. Neither action forces power off.
 

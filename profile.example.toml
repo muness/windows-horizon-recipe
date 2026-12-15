@@ -33,3 +33,21 @@ tools_iso = ""
 keep_support_media = false
 # Optional CPU affinity. Choose IDs from this host's lscpu output.
 cpu_set = ""
+
+# Optional: start the VM with your own command instead of tools/start-domain, for example to add
+# a VPN NIC (examples/vpn-netns/start-with-vpn-nic). {domain} is replaced by the VM's UUID. The
+# command must print any notes on stderr and leave the VM running.
+# start_command = ["/path/to/start-with-vpn-nic", "{domain}"]
+
+# Optional: buttons in the controls window, for a host-side VPN client, status checks or any
+# tool. The arguments are a list, never a shell string; {wayland_display} and {domain} are
+# replaced. By default a button starts the command detached; with output = true it runs to
+# completion (timeout in seconds, default 120) and the output is shown below the buttons.
+# actions_tab = "VPN"
+# [[actions]]
+# label = "Open VPN client"
+# command = ["pkexec", "/usr/local/bin/vpn-netns", "ui", "{wayland_display}"]
+# [[actions]]
+# label = "VPN status"
+# command = ["pkexec", "/usr/local/bin/vpn-netns", "status"]
+# output = true
