@@ -231,7 +231,8 @@ def main(profile):
     button("Preview host BlurCam", preview)
     box = page("Display")
     bus = "org.kde.StatusNotifierItem.client_" + hashlib.sha256(domain.encode()).hexdigest()[:16]
-    display = Display(box, domain, Path(__file__).with_name("fit-vnc-window"), bus, saved.parent / "tray-resolution")
+    display = Display(box, domain, Path(__file__).with_name("fit-vnc-window"), bus, saved.parent / "tray-resolution",
+                      cfg.get("secondary_display", ""))
     diag_page = page("Diagnostics")
     diagnostics = Diagnostics(diag_page, profile, cfg)
     for title, actions in vpn_tabs(cfg):
@@ -252,6 +253,10 @@ def main(profile):
             diagnostics.refresh()
 
     def on_state(state):
+        if display.vm_state == "running" and state != "running":
+            display.remember()
+        if state == "running" and display.vm_state in ("shut off", "in shutdown"):
+            display.after_boot()  # started or restarted while this window is open
         audio.vm_state = state
         try:
             refresh_live()

@@ -1,6 +1,7 @@
 """Live controls for a session-libvirt Windows workstation."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import uuid
 
@@ -20,6 +21,26 @@ def run(*cmd):
     if result.returncode:
         raise ValueError(result.stderr.strip() or f"{cmd[0]} exited with status {result.returncode}")
     return result.stdout.strip()
+
+
+SIZE = re.compile(r"\d{3,5}x\d{3,5}")
+
+
+def remember_size(current, boot_size, last_file):
+    """Keep the last size the user had running, not the firmware default a boot starts at."""
+    if SIZE.fullmatch(current or "") and current != boot_size:
+        if not last_file.exists() or last_file.read_text().strip() != current:
+            last_file.write_text(current + "\n")
+
+
+def refit_target(saved_mode, last_file, boot_size):
+    """The size to restore after a boot: the saved preset, else the last size the user had.
+
+    None when there is nothing to restore or the VM already boots at that size.
+    """
+    target = saved_mode if SIZE.fullmatch(saved_mode or "") else (
+        last_file.read_text().strip() if last_file.exists() else "")
+    return target if SIZE.fullmatch(target) and target != boot_size else None
 
 
 def vm_pid(domain):
@@ -176,8 +197,10 @@ class Audio:
 
 class Display:
     """Use the tray's own presets, persistence and viewer reconnection."""
-    def __init__(self, box, domain, helper, bus_name, saved):
+    def __init__(self, box, domain, helper, bus_name, saved, boot_size=""):
         self.domain, self.helper, self.saved = domain, helper, saved
+        self.boot_size, self.last_file = boot_size, saved.parent / "last-resolution"
+        self.refit_tries, self.refit_process = 0, None
         self.vm_state = "checking VM state"
         self.label = Gtk.Label(xalign=0)
         self.combo = Gtk.ComboBoxText()
@@ -209,9 +232,8 @@ class Display:
         self.current = ""
         if self.vm_state == "running":
             try:
-                gpu = gpu_socket(self.domain)
-                display = "unix:" + str(gpu) if gpu.is_socket() else run("virsh", "--readonly", "-c", "qemu:///session", "vncdisplay", self.domain)
-                self.current = run(self.helper, "--current", display)
+                self.current = run(self.helper, "--current", self.endpoint())
+                remember_size(self.current, self.boot_size, self.last_file)
             except ERRORS:
                 pass
         inactive = "VM is off" if self.vm_state == "shut off" else self.vm_state
@@ -221,6 +243,45 @@ class Display:
             self.combo.set_active_id(self.pref or self.current)
         self.sensitivity()
         return False
+
+    def endpoint(self):
+        gpu = gpu_socket(self.domain)
+        return "unix:" + str(gpu) if gpu.is_socket() else run("virsh", "--readonly", "-c", "qemu:///session", "vncdisplay", self.domain)
+
+    def remember(self):
+        """Last chance to read the running size, as the VM leaves 'running'."""
+        try:
+            remember_size(run(self.helper, "--current", self.endpoint()), self.boot_size, self.last_file)
+        except ERRORS:
+            pass
+
+    def after_boot(self):
+        """Windows comes up at the firmware's size. Put it back to the saved or last-used one."""
+        self.refit_tries = 0
+        GLib.timeout_add_seconds(8, self.refit)
+
+    def refit(self):
+        self.refit_tries += 1
+        if self.vm_state != "running" or self.refit_tries > 30:
+            return False
+        target = refit_target(self.pref, self.last_file, self.boot_size)
+        if not target:
+            return False
+        try:
+            current = run(self.helper, "--current", self.endpoint())
+        except ERRORS:
+            current = ""
+        if current == target:
+            self.refresh()
+            return False
+        # The resize service may not be running yet; keep trying until it takes.
+        if current and (self.refit_process is None or self.refit_process.poll() is not None):
+            try:
+                self.refit_process = subprocess.Popen([str(self.helper), target, self.endpoint()],
+                                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except ERRORS:
+                return False
+        return True
 
     def activate(self, *_):
         mode = self.combo.get_active_id()
