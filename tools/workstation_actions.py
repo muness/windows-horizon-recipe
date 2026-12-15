@@ -1,10 +1,11 @@
-"""Buttons defined in the profile: a VPN client window, status checks, any host-side tool.
+"""One tab per `[[vpn]]` entry in the profile that has `[[vpn.actions]]`: a VPN client window,
+status checks, any host-side tool.
 
-Each `[[actions]]` entry in the profile has a `label` and a `command` (an argument list, never a
-shell string). `{wayland_display}` and `{domain}` are replaced in the arguments. By default the
-command starts detached in its own user scope, like the tray's launchers. With `output = true`
-it runs to completion (default limit 120 s, `timeout` changes it) and its output is shown below
-the buttons.
+The tab is titled "<name> VPN". Each action has a `label` and a `command` (an argument list,
+never a shell string). `{wayland_display}` and `{domain}` are replaced in the arguments. By
+default the command starts detached in its own user scope, like the tray's launchers. With
+`output = true` it runs to completion (default limit 120 s, `timeout` changes it) and its output
+is shown below the buttons.
 """
 import os
 import subprocess
@@ -13,6 +14,17 @@ from threading import Thread
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
+
+
+def vpn_tabs(cfg):
+    """(title, actions) for each VPN that defines actions."""
+    tabs = []
+    for vpn in cfg.get("vpn", []):
+        if not (isinstance(vpn.get("name"), str) and vpn["name"].strip()):
+            raise ValueError("Each [[vpn]] entry in the profile needs a name")
+        if vpn.get("actions"):
+            tabs.append((vpn["name"].strip() + " VPN", vpn["actions"]))
+    return tabs
 
 
 def argv_of(action, domain):
@@ -30,11 +42,11 @@ def argv_of(action, domain):
 
 
 class Actions:
-    def __init__(self, box, cfg, report):
-        self.domain = cfg["domain"]
+    def __init__(self, box, domain, actions, report):
+        self.domain = domain
         self.report = report
         self.closed = False
-        for action in cfg["actions"]:
+        for action in actions:
             button = Gtk.Button(label=str(action.get("label", "?")))
             button.connect("clicked", self.click, action, button)
             box.add(button)

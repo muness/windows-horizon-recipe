@@ -2,8 +2,8 @@
 """Start from the installed definition, with one-boot fallbacks for detached devices.
 
 With a profile (--profile) it also applies two optional features for this boot only:
-  vpn_socket           a second NIC on a passt socket (see VPN.md); skipped with a note if
-                       the socket does not exist yet
+  [[vpn]] socket       one extra NIC per [[vpn]] entry with a passt socket (see VPN.md); an entry
+                       whose socket does not exist yet is skipped with a note
   management_ssh_port  forward host 127.0.0.1:PORT to guest port 22 on the first NIC
                        (see MANAGEMENT.md)
 The saved libvirt definition is never edited.
@@ -58,49 +58,61 @@ def next_mac(mac):
     return ':'.join(octets)
 
 
-def vpn_nic(root, cfg):
-    """Add a second NIC on the profile's vpn_socket. Returns (changed, note)."""
-    socket_path = cfg.get('vpn_socket')
-    if not socket_path:
-        return False, None
-    socket_path = os.path.expanduser(socket_path.replace('{uid}', str(os.getuid())))
-    if not os.path.exists(socket_path):
-        return False, f'VPN NIC not attached: {socket_path} is missing (start the VPN bridge, then restart the VM)'
+def vpn_nics(root, cfg):
+    """Add one NIC per [[vpn]] entry that has a socket. Returns (changed, notes).
+
+    NIC k (1-based) gets the first NIC's MAC plus k, in profile order.
+    """
+    entries = [v for v in cfg.get('vpn', []) if v.get('socket')]
+    if not entries:
+        return False, []
     devices = root.find('devices')
     nics = devices.findall('interface')
     if len(nics) != 1 or nics[0].get('type') != 'user':
-        raise ValueError('vpn_socket needs exactly one user-mode NIC in the saved definition')
-
-    # A new PCIe root port on the next function of the existing root-port slot: a running
-    # guest has no free hotplug slot, so the NIC can only be added at boot.
-    ports = [c for c in devices.findall('controller')
-             if c.get('type') == 'pci' and c.get('model') == 'pcie-root-port']
-    slot = ports[0].find('address').get('slot')
-    function = len([c for c in ports if c.find('address').get('slot') == slot])
-    if function > 7:
-        raise ValueError('No free function on the root-port slot for the VPN NIC')
-    index = max(int(c.get('index')) for c in ports) + 1
-    chassis = max(int(c.find('target').get('chassis')) for c in ports) + 1
-    port = max(int(c.find('target').get('port'), 16) for c in ports) + 1
-    controller = ET.Element('controller', type='pci', index=str(index), model='pcie-root-port')
-    ET.SubElement(controller, 'model', name='pcie-root-port')
-    ET.SubElement(controller, 'target', chassis=str(chassis), port=hex(port))
-    ET.SubElement(controller, 'address', type='pci', domain='0x0000', bus='0x00',
-                  slot=slot, function=hex(function))
-    devices.insert(list(devices).index(ports[-1]) + 1, controller)
-
-    # Windows keeps one adapter per MAC: the first NIC stays exactly as it was.
-    mac = next_mac(nics[0].find('mac').get('address'))
-    # JSON syntax like libvirt's own devices. A legacy-syntax -device with bus=pci.N failed
-    # with "Bus 'pci.N' not found"; the same device in JSON worked.
-    # reconnect-ms lets the NIC rejoin after passt restarts instead of staying disconnected.
-    netdev = {'type': 'stream', 'id': 'vpnnet', 'server': False, 'reconnect-ms': 1000,
-              'addr': {'type': 'unix', 'path': socket_path}}
-    nic = {'driver': 'virtio-net-pci', 'netdev': 'vpnnet', 'mac': mac, 'bus': f'pci.{index}', 'addr': '0x0'}
+        raise ValueError('a [[vpn]] socket needs exactly one user-mode NIC in the saved definition')
     cmd = root.find(Q + 'commandline')
-    for value in ('-netdev', json.dumps(netdev), '-device', json.dumps(nic)):
-        ET.SubElement(cmd, Q + 'arg', value=value)
-    return True, f'VPN NIC {mac} on {socket_path}'
+    mac = nics[0].find('mac').get('address')
+    changed, notes = False, []
+    for number, vpn in enumerate(entries):
+        name = vpn.get('name', f'VPN {number + 1}')
+        socket_path = os.path.expanduser(vpn['socket'].replace('{uid}', str(os.getuid())))
+        # The MAC stays reserved even when this VPN is skipped, so adapters keep their identity.
+        mac = next_mac(mac)
+        if not os.path.exists(socket_path):
+            notes.append(f'{name} NIC not attached: {socket_path} is missing '
+                         '(start its bridge, then restart the VM)')
+            continue
+
+        # A new PCIe root port on the next function of the existing root-port slot: a running
+        # guest has no free hotplug slot, so the NIC can only be added at boot.
+        ports = [c for c in devices.findall('controller')
+                 if c.get('type') == 'pci' and c.get('model') == 'pcie-root-port']
+        slot = ports[0].find('address').get('slot')
+        function = len([c for c in ports if c.find('address').get('slot') == slot])
+        if function > 7:
+            raise ValueError('No free function on the root-port slot for the VPN NIC')
+        index = max(int(c.get('index')) for c in ports) + 1
+        chassis = max(int(c.find('target').get('chassis')) for c in ports) + 1
+        port = max(int(c.find('target').get('port'), 16) for c in ports) + 1
+        controller = ET.Element('controller', type='pci', index=str(index), model='pcie-root-port')
+        ET.SubElement(controller, 'model', name='pcie-root-port')
+        ET.SubElement(controller, 'target', chassis=str(chassis), port=hex(port))
+        ET.SubElement(controller, 'address', type='pci', domain='0x0000', bus='0x00',
+                      slot=slot, function=hex(function))
+        devices.insert(list(devices).index(ports[-1]) + 1, controller)
+
+        # JSON syntax like libvirt's own devices. A legacy-syntax -device with bus=pci.N failed
+        # with "Bus 'pci.N' not found"; the same device in JSON worked.
+        # reconnect-ms lets the NIC rejoin after passt restarts instead of staying disconnected.
+        netdev = {'type': 'stream', 'id': f'vpnnet{number}', 'server': False, 'reconnect-ms': 1000,
+                  'addr': {'type': 'unix', 'path': socket_path}}
+        nic = {'driver': 'virtio-net-pci', 'netdev': f'vpnnet{number}', 'mac': mac,
+               'bus': f'pci.{index}', 'addr': '0x0'}
+        for value in ('-netdev', json.dumps(netdev), '-device', json.dumps(nic)):
+            ET.SubElement(cmd, Q + 'arg', value=value)
+        notes.append(f'{name} NIC {mac} on {socket_path}')
+        changed = True
+    return changed, notes
 
 
 def forward_ssh(domain, cfg):
@@ -127,10 +139,9 @@ def start(domain, cfg=None):
         root = ET.fromstring(subprocess.check_output([*V, 'dumpxml', '--inactive', domain]))
         notes = temporary_devices(root)
         modified = bool(notes)
-        vpn_changed, vpn_note = vpn_nic(root, cfg)
+        vpn_changed, vpn_notes = vpn_nics(root, cfg)
         modified = modified or vpn_changed
-        if vpn_note:
-            notes.append(vpn_note)
+        notes.extend(vpn_notes)
         if modified:
             with tempfile.NamedTemporaryFile(suffix='.xml') as f:
                 ET.ElementTree(root).write(f, encoding='utf-8')

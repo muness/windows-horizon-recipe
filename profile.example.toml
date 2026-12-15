@@ -34,22 +34,27 @@ keep_support_media = false
 # Optional CPU affinity. Choose IDs from this host's lscpu output.
 cpu_set = ""
 
-# Optional: attach a second NIC, on a passt socket that reaches a VPN client running on the
-# host (see VPN.md). Added for each boot only; skipped with a note if the socket doesn't exist.
-# vpn_socket = "/run/user/{uid}/vpn-passt.sock"
 # Optional: forward this host loopback port to the guest's SSH on the first NIC at every start
 # (see MANAGEMENT.md).
 # management_ssh_port = 2222
 
-# Optional: buttons in the controls window, for a host-side VPN client, status checks or any
-# tool. The arguments are a list, never a shell string; {wayland_display} and {domain} are
-# replaced. By default a button starts the command detached; with output = true it runs to
-# completion (timeout in seconds, default 120) and the output is shown below the buttons.
-# actions_tab = "VPN"
-# [[actions]]
+# Optional: one [[vpn]] entry per VPN you run on the host (see VPN.md). Use as many as you have.
+#   name     required; the controls window gets a tab titled "<name> VPN".
+#   socket   a passt socket that reaches this VPN: each start attaches one more NIC on it (for
+#            this boot only), in entry order. An entry whose socket doesn't exist yet is
+#            skipped with a note.
+#   actions  buttons for that tab: a VPN client window, status checks, any host-side tool. The
+#            arguments are a list, never a shell string; {wayland_display} and {domain} are
+#            replaced. By default a button starts the command detached; with output = true it
+#            runs to completion (timeout in seconds, default 120) and its output is shown below
+#            the buttons.
+# [[vpn]]
+# name = "Work"
+# socket = "/run/user/{uid}/vpn-passt.sock"
+# [[vpn.actions]]
 # label = "Open VPN client"
 # command = ["pkexec", "/usr/local/bin/vpn-netns", "ui", "{wayland_display}"]
-# [[actions]]
+# [[vpn.actions]]
 # label = "VPN status"
 # command = ["pkexec", "/usr/local/bin/vpn-netns", "status"]
 # output = true

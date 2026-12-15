@@ -29,49 +29,74 @@ def definition(mac="52:54:00:b8:ea:18", nics=1):
         "<qemu:commandline/></domain>")
 
 
-class VpnNic(unittest.TestCase):
+class VpnNics(unittest.TestCase):
     def setUp(self):
-        self.socket = Path(self.enterContext(tempfile.TemporaryDirectory())) / "vpn.sock"
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.socket = self.dir / "vpn.sock"
         self.socket.touch()
+
+    def cfg(self, *sockets):
+        return {"vpn": [{"name": name, "socket": str(path)} for name, path in sockets]}
 
     def args(self, root):
         return [a.get("value") for a in root.findall(f"./{sd.Q}commandline/{sd.Q}arg")]
 
-    def test_second_nic_gets_its_own_root_port_and_leaves_the_first_alone(self):
+    def test_nic_gets_its_own_root_port_and_leaves_the_first_alone(self):
         root = definition()
         before = ET.tostring(root.find("devices/interface"))
-        changed, note = sd.vpn_nic(root, {"vpn_socket": str(self.socket)})
+        changed, notes = sd.vpn_nics(root, self.cfg(("Work", self.socket)))
         self.assertTrue(changed)
-        self.assertIn("52:54:00:b8:ea:19", note)
+        self.assertIn("Work NIC 52:54:00:b8:ea:19", notes[0])
         self.assertEqual(ET.tostring(root.find("devices/interface")), before)
         added = root.findall("devices/controller")[-1]
         self.assertEqual((added.get("index"), added.find("target").get("chassis"), added.find("target").get("port"),
                           added.find("address").get("function")), ("4", "4", "0xb", "0x3"))
         flag, netdev, flag2, nic = self.args(root)
         self.assertEqual((flag, flag2), ("-netdev", "-device"))
-        self.assertEqual(json.loads(netdev), {"type": "stream", "id": "vpnnet", "server": False, "reconnect-ms": 1000,
+        self.assertEqual(json.loads(netdev), {"type": "stream", "id": "vpnnet0", "server": False, "reconnect-ms": 1000,
                                               "addr": {"type": "unix", "path": str(self.socket)}})
-        self.assertEqual(json.loads(nic), {"driver": "virtio-net-pci", "netdev": "vpnnet",
+        self.assertEqual(json.loads(nic), {"driver": "virtio-net-pci", "netdev": "vpnnet0",
                                            "mac": "52:54:00:b8:ea:19", "bus": "pci.4", "addr": "0x0"})
+
+    def test_two_vpns_get_separate_ports_macs_and_netdevs(self):
+        second = self.dir / "other.sock"
+        second.touch()
+        root = definition()
+        changed, notes = sd.vpn_nics(root, self.cfg(("A", self.socket), ("B", second)))
+        self.assertTrue(changed)
+        self.assertEqual(len(notes), 2)
+        ports = root.findall("devices/controller")[-2:]
+        self.assertEqual([(p.get("index"), p.find("address").get("function")) for p in ports], [("4", "0x3"), ("5", "0x4")])
+        devices = [json.loads(a) for a in self.args(root)[1::2]]
+        self.assertEqual([d["id"] for d in devices[::2]], ["vpnnet0", "vpnnet1"])
+        self.assertEqual([(d["mac"], d["bus"]) for d in devices[1::2]],
+                         [("52:54:00:b8:ea:19", "pci.4"), ("52:54:00:b8:ea:1a", "pci.5")])
 
     def test_missing_socket_changes_nothing_and_says_so(self):
         root = definition()
         before = ET.tostring(root)
-        changed, note = sd.vpn_nic(root, {"vpn_socket": str(self.socket) + ".gone"})
+        changed, notes = sd.vpn_nics(root, self.cfg(("Work", self.dir / "gone")))
         self.assertFalse(changed)
-        self.assertIn("not attached", note)
+        self.assertIn("Work NIC not attached", notes[0])
         self.assertEqual(ET.tostring(root), before)
+
+    def test_skipped_vpn_keeps_its_mac_so_the_next_one_is_stable(self):
+        root = definition()
+        changed, _ = sd.vpn_nics(root, self.cfg(("A", self.dir / "gone"), ("B", self.socket)))
+        self.assertTrue(changed)
+        self.assertEqual(json.loads(self.args(root)[3])["mac"], "52:54:00:b8:ea:1a")
 
     def test_no_profile_setting_is_a_no_op(self):
         root = definition()
-        self.assertEqual(sd.vpn_nic(root, {}), (False, None))
+        self.assertEqual(sd.vpn_nics(root, {}), (False, []))
+        self.assertEqual(sd.vpn_nics(root, {"vpn": [{"name": "Actions only"}]}), (False, []))
 
     def test_mac_wraps_instead_of_overflowing(self):
         self.assertEqual(sd.next_mac("52:54:00:b8:ea:ff"), "52:54:00:b8:ea:00")
 
     def test_refuses_a_definition_with_more_than_one_nic(self):
         with self.assertRaisesRegex(ValueError, "exactly one"):
-            sd.vpn_nic(definition(nics=2), {"vpn_socket": str(self.socket)})
+            sd.vpn_nics(definition(nics=2), self.cfg(("Work", self.socket)))
 
 
 class SshForward(unittest.TestCase):
