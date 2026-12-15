@@ -1,0 +1,23 @@
+#!/usr/bin/bash
+# Put files in the guest as a small CD: builds an ISO from FILE... and swaps it into a running
+# guest's removable CD drive. Needs no network and no working clipboard in the guest.
+# Usage: insert-iso DOMAIN DRIVE_ID FILE...      (DRIVE_ID: a drive in `info block`, e.g. cd2)
+# The disc is labelled AGENT, so Windows shows it as a CD drive named AGENT. The saved libvirt
+# definition is untouched: the drive's original disc returns on the next power-on.
+set -euo pipefail
+[[ $# -ge 3 ]] || { echo 'Usage: insert-iso DOMAIN DRIVE_ID FILE...' >&2; exit 2; }
+domain=$1 drive=$2
+shift 2
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp -- "$@" "$work/"
+iso=${XDG_CACHE_HOME:-$HOME/.cache}/windows-horizon-agent.iso
+mkdir -p "$(dirname "$iso")"
+xorriso -as mkisofs -quiet -V AGENT -J -r -o "$iso" "$work" 2>/dev/null
+hmp() { virsh -c qemu:///session qemu-monitor-command "$domain" --hmp "$1"; }
+hmp 'info block' | grep -q "^$drive " || { echo "No drive $drive in $domain" >&2; exit 1; }
+# Eject first: a bare `change` was not noticed by Windows on a USB CD drive.
+hmp "eject -f $drive" >/dev/null
+sleep 2
+hmp "change $drive $iso raw"
+hmp 'info block' | grep -A1 "^$drive "

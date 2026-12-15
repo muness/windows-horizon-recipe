@@ -1,0 +1,43 @@
+# Manage the Windows guest from the host
+
+Setting up Horizon Client, a VPN route or a driver in the guest means typing into a window. This page sets up a way to run scripts in the guest from the host instead: OpenSSH Server in Windows, reached through a loopback port that QEMU forwards, with a key only the host holds. The same channel works for a person at a shell, a script or a coding assistant.
+
+**Caution.** This gives whoever holds the key an administrator shell in a guest that may hold your Horizon, VPN and mail sign-ins. Keep the key readable only by you. Check your client's rules on remote management of an endpoint before enabling it. Everything below is reachable only from the host's loopback, and the guest accepts it only from QEMU's user network.
+
+Reference scripts are in `examples/guest-management/`.
+
+## How it fits
+
+- The guest's **ordinary NIC** is QEMU's user network (guest `10.0.2.15`, gateway `10.0.2.2`). A forward in QEMU's monitor maps host `127.0.0.1:2222` to guest port 22. Connections reach the guest from `10.0.2.2`.
+- The guest's firewall rule for SSH accepts only `10.0.2.2`. If the guest also has a [VPN adapter](VPN.md), nothing listens for it.
+- The host holds an ed25519 key (`agent_ed25519` in a private directory). The guest accepts only that key; password logins are off.
+- `guest-ps` copies a `.ps1` file to the guest and runs it as an administrator.
+
+## Set it up once
+
+1. On the host, make a key: `ssh-keygen -t ed25519 -N '' -C guest-agent -f ~/.local/share/windows-horizon-guest/agent_ed25519` in a directory with mode 700.
+2. Put the public key's first two fields into `examples/guest-management/guest-ssh-bootstrap.example.ps1`.
+3. Get the script into the guest **without a working clipboard**. Build a tiny CD and swap it into the running guest's removable drive: `insert-iso DOMAIN cd2 guest-ssh-bootstrap.example.ps1` (use a drive name from `info block` in the QEMU monitor; the recipe's setup CD drive works). Windows shows a CD drive labelled `AGENT`. In an administrator PowerShell, type one line (the drive letter is whatever Explorer shows):
+   ```
+   powershell -NoProfile -ep bypass -f D:\guest-ssh-bootstrap.example.ps1
+   ```
+   The script installs OpenSSH Server (a Windows Update download), writes the key, sets the firewall rule and starts the service.
+4. On the host, forward the port. This lives in the QEMU process, so repeat it after every start:
+   ```sh
+   virsh -c qemu:///session qemu-monitor-command DOMAIN --hmp 'hostfwd_add hostnet0 tcp:127.0.0.1:2222-:22'
+   ```
+5. `export GUEST_USER=<your Windows account name>` (it often differs from your Linux name; read it from the path in a PowerShell prompt) and try: `examples/guest-management/guest-ps some-script.ps1`.
+
+## Things that went wrong
+
+- **Don't type the script in.** Remmina's *Send clipboard content as keystrokes* left a key held down in the guest, so a letter repeated until the guest was reset. The CD swap needs no clipboard and no network.
+- **A bare `change` didn't show the new CD in Windows.** Eject first, then change, which `insert-iso` does.
+- **Quoting through SSH into Windows PowerShell breaks** even for short commands (`$_`, nested quotes). Always send a script file and run it with `-File`, which is what `guest-ps` does.
+- **Run a script in the signed-in user's session** (to read that session's clipboard, say) with a scheduled task whose principal is the account's **SID** and logon type Interactive. A `DOMAIN\user` name failed with "No mapping between account names and security IDs" on the reference guest, whose profile is redirected to OneDrive (probably a Microsoft-account sign-in; not checked).
+- **Your PowerShell profile prints an error on every call** if scripts are disabled for the guest. It is harmless; `guest-ps` filters those lines.
+
+## Clipboard
+
+Host-to-guest and guest-to-host clipboard needs a SPICE agent in the guest that speaks to QEMU's `qemu-vdagent` channel. The recipe's `patches/clipboard` builds one for ARM64 (README, *Rebuilding the Windows helpers*). The service from a guest-tools distribution plus that patched agent installed and ran in the signed-in session on the reference guest, and the agent's log showed the host's clipboard grab arriving after each host copy.
+
+An automated paste test, using the scheduled-task approach above, did not see the copied text, and the reverse direction did not change the host clipboard. A hand test is still the thing to do: copy in one side, paste in the other, with the viewer window focused (on Wayland the viewer sees clipboard changes only while it has focus). Until that works, the CD swap above is the reliable way to move a file into the guest.

@@ -1,0 +1,25 @@
+#!/usr/bin/bash
+# Run a PowerShell script file inside the Windows guest as an administrator, over SSH to the
+# loopback port forwarded to the guest (see MANAGEMENT.md). Usage: guest-ps SCRIPT.ps1 [ARGS...]
+#
+#   GUEST_USER  Windows account name (required; often not your Linux user name)
+#   GUEST_PORT  host loopback port forwarded to guest port 22 (default 2222)
+#   GUEST_DIR   directory with the agent key `agent_ed25519` and `known_hosts`
+#               (default ${XDG_DATA_HOME:-~/.local/share}/windows-horizon-guest)
+#
+# Scripts are copied to the guest's temp directory and run with -File. Quoting anything
+# non-trivial through ssh into Windows PowerShell breaks. A profile that fails under the guest's
+# execution policy prints noise on every call; it is filtered from the output.
+set -euo pipefail
+user=${GUEST_USER:?set GUEST_USER to the Windows account name}
+port=${GUEST_PORT:-2222}
+dir=${GUEST_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/windows-horizon-guest}
+opts=(-i "$dir/agent_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes -o "UserKnownHostsFile=$dir/known_hosts" -o LogLevel=ERROR)
+[[ $# -ge 1 && -f $1 ]] || { echo 'Usage: guest-ps SCRIPT.ps1 [ARGS...]' >&2; exit 2; }
+script=$1
+shift
+name=$(basename "$script")
+scp -q "${opts[@]}" -P "$port" "$script" "$user@127.0.0.1:C:/Users/$user/AppData/Local/Temp/$name"
+ssh -q "${opts[@]}" -p "$port" "$user@127.0.0.1" \
+    "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\$user\\AppData\\Local\\Temp\\$name $*" 2>&1 |
+    grep -vE 'Profile\.ps1|running scripts is disabled|about_Execution_Policies|^At line:|CategoryInfo|FullyQualifiedErrorId|^\+|^\. :' || true
