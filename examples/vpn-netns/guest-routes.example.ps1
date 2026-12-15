@@ -20,7 +20,7 @@ Set-NetIPInterface -InterfaceAlias VPN -AddressFamily IPv4 -AutomaticMetric Disa
 $gateway = (Get-NetIPConfiguration -InterfaceAlias VPN).IPv4DefaultGateway.NextHop
 foreach ($prefix in $Prefixes) {
     Get-NetRoute -InterfaceAlias VPN -DestinationPrefix $prefix -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false
-    New-NetRoute -InterfaceAlias VPN -DestinationPrefix $prefix -NextHop $gateway -RouteMetric 1 -PolicyStore PersistentStore | Out-Null
+    New-NetRoute -InterfaceAlias VPN -DestinationPrefix $prefix -NextHop $gateway -RouteMetric 1 | Out-Null
 }
 
 # Name resolution: only the VPN namespace goes to the VPN's servers.

@@ -28,7 +28,9 @@ What was run on the author's machine (Apple M2 Max, Linux with systemd-networkd 
 - The client ran in the namespace and connected. Inside the namespace, the VPN's DNS resolved an internal name and an HTTPS request to it succeeded.
 - passt in the namespace served a Windows guest as its **only** NIC: DHCP, DNS through the tunnel and TCP connections all worked, and Horizon Client in the guest reached its connection server.
 
-Not yet run: the **two-NIC** variant that `start-with-vpn-nic` builds (only its generated QEMU arguments were checked), `reconnect-ms`, and `guest-routes.example.ps1`. The generic scripts in `examples/` are mechanical renames of the working originals; they were syntax-checked but not run as renamed. Treat all of it as a starting point.
+The **two-NIC** variant also ran, using the author's equivalent of `start-with-vpn-nic` and the routes example (this recipe's generic copies are mechanical renames that were syntax-checked, not run as renamed). With the default route kept on the ordinary adapter and an NRPT rule for the VPN's DNS suffix, an internal name resolved through the VPN's DNS and a TCP connection to its HTTPS port succeeded from the VPN adapter. Without those two settings Windows queried both resolvers. In a capture, one lookup under the VPN's domain (a domain-controller SRV query) got an empty success from the ordinary resolver and records from the VPN's; Horizon Client reported a resolution error in that state, though its own lookup was not captured.
+
+Not yet run: `reconnect-ms` after a passt restart. Treat all of it as a starting point.
 
 **Caution.** Check your VPN administrator's rules first. Running the client on a different OS than the one your Horizon session uses can conflict with device-posture checks, supported-platform lists or acceptable-use terms. The vendor's Linux package is proprietary: take it from your administrator and keep it out of Git.
 
@@ -87,6 +89,9 @@ Which ranges the VPN really serves depends on your deployment. Start broad (RFC 
 
 ## Pitfalls seen
 
+- **`New-NetRoute -PolicyStore PersistentStore`** was rejected ("Invalid parameter"). Omit the parameter; the route is created without it and the example script does that.
+- **Quoting through SSH into Windows PowerShell** broke even short commands (`$_`, nested quotes). Copy a `.ps1` to the guest and run it with `powershell -NoProfile -ExecutionPolicy Bypass -File`; the same goes for anything that must run in the logged-in user's session (use a scheduled task with an interactive principal).
+- **Remmina's "Send clipboard content as keystrokes"** left a key stuck in the guest, which then repeated it. To get a first script into a guest with no working clipboard, put it on a small ISO and swap it into a USB CD drive with `change cd2 file.iso raw` (eject first if Windows doesn't see the new disc).
 - **"Function not implemented" from libvirt.** After a long-running session, `virsh` failed on lock and token files with that error, and starting a guest failed. Restarting the session's `virtqemud` with no guests running fixed it. The daemon had a seccomp filter. The cause was not established.
 - **`virsh shutdown` can be ignored.** Windows didn't react to the ACPI request for four minutes. Shutting down from inside Windows worked.
 - **Display size after a one-off launch.** The guest came back at its default size. Running `tools/fit-vnc-window WIDTHxHEIGHT unix:$XDG_RUNTIME_DIR/DOMAIN-gpu.sock` set it again. The tray's *Fit to window* probably doesn't refit a viewer window it already fitted; not tested.
