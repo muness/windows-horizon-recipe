@@ -87,6 +87,17 @@ Both adapters get a default route by DHCP. Make the choice explicit (`guest-rout
 
 Which ranges the VPN really serves depends on your deployment. Start broad (RFC 1918) and narrow it once you know.
 
+## Order of operations
+
+Each step needs the one before it. The controls window's VPN tab lists them as numbered buttons and enforces the order: a button stays disabled (its tooltip says what it is waiting for) until the state it needs is really there, and shows a ✓ once its own result exists. The state is read live from the host, not remembered from clicks, so it stays right after a VPN drop, a passt restart or a VM restart. The profile declares the probes as `[[vpn.checks]]` (unprivileged commands, exit 0 = true) and the buttons name them in `requires`, `blocked_by` and `done` (see `profile.example.toml`).
+
+1. **Start the VPN network** (namespace plus the VPN agent). The client can't connect without its agent.
+2. **Open the VPN client and connect.** The tunnel device must exist and be up.
+3. **Start the passt bridge.** passt copies its address from the tunnel, so it can't start before step 2 has finished.
+4. **Start or restart the VM.** The second NIC is attached when the VM starts, and only if the passt socket already exists. A VM started earlier has one NIC; if you connect the VPN afterwards, restart it. (Restarting from the controls window is a graceful guest shutdown.)
+
+If the passt bridge restarts later, the NIC rejoins on its own (`reconnect-ms`). If the VPN reconnects with a different tunnel address, passt must be restarted (it fixes the address at start); restarting the VM afterwards is the sure way to renew the guest's lease.
+
 ## Pitfalls seen
 
 - **`New-NetRoute -PolicyStore PersistentStore`** was rejected ("Invalid parameter"). Omit the parameter; the route is created without it and the example script does that.

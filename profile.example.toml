@@ -47,13 +47,21 @@ cpu_set = ""
 #            arguments are a list, never a shell string; {wayland_display} and {domain} are
 #            replaced. By default a button starts the command detached; with output = true it
 #            runs to completion (timeout in seconds, default 120) and its output is shown below
-#            the buttons.
+#            the buttons. Buttons appear in the order listed; number the labels for steps that
+#            must run in sequence (VPN.md, "Order of operations").
 # [[vpn]]
 # name = "Work"
 # socket = "/run/user/{uid}/vpn-passt.sock"
+# [[vpn.checks]]                      # optional: live state the buttons depend on
+# name = "up"                         #   unprivileged command, polled; exit 0 = true
+# label = "VPN agent"
+# command = ["/usr/bin/systemctl", "is-active", "--quiet", "vpn-netns"]
 # [[vpn.actions]]
 # label = "Open VPN client"
 # command = ["pkexec", "/usr/local/bin/vpn-netns", "ui", "{wayland_display}"]
+# requires = ["up"]                   # disabled until every named check is true
+# blocked_by = []                     # disabled while any named check is true
+# done = "up"                         # a check whose truth puts a ✓ on the button
 # [[vpn.actions]]
 # label = "VPN status"
 # command = ["pkexec", "/usr/local/bin/vpn-netns", "status"]
