@@ -57,6 +57,8 @@ cpu_set = ""
 # label = "VPN agent"
 # notify_lost = "VPN agent stopped"   # desktop notification when this goes from true to false
 # notify_if = []                      #   ...only while every check named here is true
+# on_gain = ["{tools}/close-window", "VpnClientClass"]  # command when this goes from false to true
+# on_gain_delay = 3                   #   seconds to wait first (close-window closes a Hyprland window by class)
 # command = ["/usr/bin/systemctl", "is-active", "--quiet", "vpn-netns"]
 # [[vpn.actions]]
 # label = "Open VPN client"
