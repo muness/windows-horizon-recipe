@@ -21,6 +21,9 @@ def vpn_tabs(cfg):
             for check in checks:
                 if not set(check.get("notify_if", [])) <= set(names):
                     raise ValueError(f"notify_if of '{check['name']}' names an unknown check")
+                gain = check.get("on_gain")
+                if gain is not None and not (isinstance(gain, list) and gain and all(isinstance(a, str) for a in gain)):
+                    raise ValueError(f"on_gain of '{check['name']}' must be a non-empty argument list")
             for action in vpn["actions"]:
                 for key in ("requires", "blocked_by"):
                     if not set(action.get(key, [])) <= set(names):

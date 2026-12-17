@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from workstation_steps import argv_of, availability, vpn_tabs
-from workstation_watch import lost
+from workstation_watch import gained, lost
 sys.path.pop(0)
 
 ACTION = {"label": "Status", "command": ["tool", "{domain}"]}
@@ -89,6 +89,21 @@ class Notifications(unittest.TestCase):
 
     def test_checks_without_a_message_never_notify(self):
         self.assertEqual(lost({"quiet": True}, {"quiet": False}, self.CHECKS), [])
+
+
+class OnGain(unittest.TestCase):
+    CHECKS = [{"name": "on", "on_gain": ["close-it"]}, {"name": "plain"}]
+
+    def test_only_a_false_to_true_change_triggers_the_command(self):
+        self.assertEqual([c["name"] for c in gained({"on": False}, {"on": True}, self.CHECKS)], ["on"])
+        self.assertEqual(gained({}, {"on": True}, self.CHECKS), [])
+        self.assertEqual(gained({"on": True}, {"on": True}, self.CHECKS), [])
+        self.assertEqual(gained({"plain": False}, {"plain": True}, self.CHECKS), [])
+
+    def test_on_gain_must_be_an_argument_list(self):
+        check = {"name": "on", "label": "on", "command": ["true"], "on_gain": "close-it"}
+        with self.assertRaisesRegex(ValueError, "argument list"):
+            vpn_tabs({"vpn": [{"name": "W", "checks": [check], "actions": [ACTION]}]})
 
 
 if __name__ == "__main__":
