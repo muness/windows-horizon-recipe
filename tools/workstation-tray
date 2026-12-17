@@ -14,6 +14,7 @@ import dbus.mainloop.glib
 import dbus.service
 from gi.repository import GLib
 from display_socket import gpu_socket
+from workstation_watch import Watcher
 
 PROFILE = Path(sys.argv[1]).resolve()
 CONFIG = tomllib.loads(PROFILE.read_text())
@@ -263,6 +264,8 @@ def main():
     bus = dbus.SessionBus()
     name = dbus.service.BusName(BUS_NAME, bus)
     item, menu = Item(name), Menu(name)
+    Watcher(CONFIG, DOMAIN, {"{profile}": str(PROFILE),
+                             "{uuid}": (Path(CONFIG["directory"]).expanduser() / "domain.uuid").read_text().strip()}).start()
 
     def register(*_):
         try:

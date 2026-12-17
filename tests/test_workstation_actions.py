@@ -1,10 +1,11 @@
-"""The VPN tabs come from the profile's [[vpn]] entries; no display needed."""
+"""The VPN steps come from the profile's [[vpn]] entries; no display needed."""
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from workstation_actions import argv_of, availability, vpn_tabs
+from workstation_steps import argv_of, availability, vpn_tabs
+from workstation_watch import lost
 sys.path.pop(0)
 
 ACTION = {"label": "Status", "command": ["tool", "{domain}"]}
@@ -66,6 +67,28 @@ class Steps(unittest.TestCase):
         check = {"name": "up", "label": "agent", "command": ["true"]}
         with self.assertRaisesRegex(ValueError, "unique name"):
             vpn_tabs({"vpn": [{"name": "W", "checks": [check, check], "actions": [ACTION]}]})
+
+
+class Notifications(unittest.TestCase):
+    CHECKS = [{"name": "on", "notify_lost": "VPN dropped"},
+              {"name": "bridge", "notify_lost": "Bridge stale", "notify_if": ["on"]},
+              {"name": "quiet"}]
+
+    def test_a_check_that_goes_true_to_false_notifies_once(self):
+        self.assertEqual(lost({"on": True}, {"on": False}, self.CHECKS), ["VPN dropped"])
+        self.assertEqual(lost({"on": False}, {"on": False}, self.CHECKS), [])
+
+    def test_a_check_false_from_the_start_stays_quiet(self):
+        self.assertEqual(lost({}, {"on": False}, self.CHECKS), [])
+
+    def test_notify_if_suppresses_knock_on_losses(self):
+        both = lost({"on": True, "bridge": True}, {"on": False, "bridge": False}, self.CHECKS)
+        self.assertEqual(both, ["VPN dropped"])
+        stale = lost({"on": True, "bridge": True}, {"on": True, "bridge": False}, self.CHECKS)
+        self.assertEqual(stale, ["Bridge stale"])
+
+    def test_checks_without_a_message_never_notify(self):
+        self.assertEqual(lost({"quiet": True}, {"quiet": False}, self.CHECKS), [])
 
 
 if __name__ == "__main__":

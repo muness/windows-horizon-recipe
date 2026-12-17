@@ -96,6 +96,8 @@ Each step needs the one before it. The controls window's VPN tab lists them as n
 3. **Start the passt bridge.** passt copies its address from the tunnel, so it can't start before step 2 has finished.
 4. **Start or restart the VM.** The second NIC is attached when the VM starts, and only if the passt socket already exists. A VM started earlier has one NIC; if you connect the VPN afterwards, restart it. (Restarting from the controls window is a graceful guest shutdown.)
 
+Two probes matter beyond "is it running": the bridge counts as up only while passt's address matches the tunnel's current one (a reconnect often hands out a new address), and the NIC counts as attached only if the VM started after the bridge did. A check with `notify_lost` raises a desktop notification when it goes from true to false, and a button that runs to completion raises one when its command fails; the tray runs the watcher, so restart the tray after changing the profile.
+
 If the passt bridge restarts later, the NIC rejoins on its own (`reconnect-ms`). If the VPN reconnects with a different tunnel address, passt must be restarted (it fixes the address at start); restarting the VM afterwards is the sure way to renew the guest's lease.
 
 ## Pitfalls seen

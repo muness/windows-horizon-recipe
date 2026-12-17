@@ -13,7 +13,8 @@ import xml.etree.ElementTree as ET
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
-from workstation_actions import Actions, vpn_tabs
+from workstation_actions import Actions
+from workstation_steps import vpn_tabs
 from workstation_controls import Audio, Display
 from workstation_diagnostics import Diagnostics
 from workstation_power import Power

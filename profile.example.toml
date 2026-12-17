@@ -55,6 +55,8 @@ cpu_set = ""
 # [[vpn.checks]]                      # optional: live state the buttons depend on
 # name = "up"                         #   unprivileged command, polled; exit 0 = true
 # label = "VPN agent"
+# notify_lost = "VPN agent stopped"   # desktop notification when this goes from true to false
+# notify_if = []                      #   ...only while every check named here is true
 # command = ["/usr/bin/systemctl", "is-active", "--quiet", "vpn-netns"]
 # [[vpn.actions]]
 # label = "Open VPN client"

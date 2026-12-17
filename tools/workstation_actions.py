@@ -11,67 +11,17 @@ The steps form a state machine driven by live state, never by what was clicked. 
 entries (`name`, `label`, `command`) are unprivileged argument lists polled every few seconds;
 exit status 0 means true. An action may list `requires` (all must be true), `blocked_by` (none
 may be true) and `done` (a check whose truth marks the step complete). A button that isn't
-available is disabled and its tooltip says what it is waiting for.
+available is disabled and its tooltip says what it is waiting for. A check with `notify_lost`
+raises a desktop notification when it goes from true to false (workstation_watch.py), and a
+button with `output = true` raises one when its command fails.
 """
-import os
 import subprocess
-import sys
-from pathlib import Path
 from threading import Event, Thread
 
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
-
-
-def vpn_tabs(cfg):
-    """(title, actions, checks) for each VPN that defines actions."""
-    tabs = []
-    for vpn in cfg.get("vpn", []):
-        if not (isinstance(vpn.get("name"), str) and vpn["name"].strip()):
-            raise ValueError("Each [[vpn]] entry in the profile needs a name")
-        if vpn.get("actions"):
-            checks = vpn.get("checks", [])
-            names = [check.get("name") for check in checks]
-            for check in checks:
-                argv_of(check, "")
-                if not isinstance(check.get("name"), str) or names.count(check["name"]) != 1:
-                    raise ValueError("Each [[vpn.checks]] entry needs a unique name")
-            for action in vpn["actions"]:
-                for key in ("requires", "blocked_by"):
-                    if not set(action.get(key, [])) <= set(names):
-                        raise ValueError(f"{key} of '{action.get('label')}' names an unknown check")
-                if "done" in action and action["done"] not in names:
-                    raise ValueError(f"done of '{action.get('label')}' names an unknown check")
-            tabs.append((vpn["name"].strip() + " VPN", vpn["actions"], checks))
-    return tabs
-
-
-def availability(action, states, labels):
-    """(enabled, why not). `states` maps check name to True, False or None (not known yet)."""
-    waiting = [labels[n] for n in action.get("requires", []) if not states.get(n)]
-    if waiting:
-        return False, "Waiting for: " + ", ".join(waiting)
-    blocking = [labels[n] for n in action.get("blocked_by", []) if states.get(n)]
-    if blocking:
-        return False, "Not needed now: " + ", ".join(blocking)
-    return True, ""
-
-
-def argv_of(action, domain, context=None):
-    command = action.get("command")
-    if not (isinstance(action.get("label"), str) and isinstance(command, list) and command and
-            all(isinstance(arg, str) for arg in command)):
-        raise ValueError("Each action needs a label and a command list")
-    values = {"{wayland_display}": os.environ.get("WAYLAND_DISPLAY", ""), "{domain}": domain,
-              "{tools}": str(Path(__file__).resolve().parent), "{python}": sys.executable,
-              **(context or {})}
-    argv = []
-    for arg in command:
-        for key, value in values.items():
-            arg = arg.replace(key, value)
-        argv.append(arg)
-    return argv
+from workstation_steps import argv_of, availability
 
 
 class Actions:
@@ -155,7 +105,7 @@ class Actions:
             self.busy.add(button)
             button.set_sensitive(False)
             self.show("$ " + " ".join(argv) + "\n…")
-            Thread(target=self.capture, args=(argv, action.get("timeout", 120), button), daemon=True).start()
+            Thread(target=self.capture, args=(argv, action.get("timeout", 120), button, action["label"]), daemon=True).start()
             return
         try:
             subprocess.Popen(["systemd-run", "--user", "--scope", "--collect", "--quiet", "--", *argv],
@@ -170,17 +120,20 @@ class Actions:
         self.wake.set()
         return False
 
-    def capture(self, argv, timeout, button):
+    def capture(self, argv, timeout, button, label):
         try:
             result = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                                     timeout=timeout)
             text = result.stdout + result.stderr
-            if result.returncode:
+            failed = bool(result.returncode)
+            if failed:
                 text += f"\n(exit status {result.returncode})"
         except subprocess.TimeoutExpired:
-            text = f"Timed out after {timeout} s."
+            text, failed = f"Timed out after {timeout} s.", True
         except OSError as exc:
-            text = str(exc)
+            text, failed = str(exc), True
+        if failed:
+            subprocess.Popen(["notify-send", "-u", "critical", "Step failed", label])
         GLib.idle_add(self.finish, button, "$ " + " ".join(argv) + "\n" + text)
 
     def finish(self, button, text):
