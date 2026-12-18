@@ -41,9 +41,8 @@ virsh -c qemu:///session domstate DOMAIN
 
 ## Display
 
-After a boot Windows comes up at the firmware size (`secondary_display`, often 2240x1400). The
-Controls window restores the saved preset or the last size you used shortly after a Start or Restart
-made while that window is open. By hand:
+After boot, QEMU and Remmina handle display sizing. The tray and Controls window do not set or
+restore a size. Only for a manual one-off change or a diagnostic:
 
 ```sh
 tools/fit-vnc-window --current unix:/run/user/$UID/DOMAIN-gpu.sock     # read the size

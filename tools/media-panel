@@ -1,6 +1,5 @@
 #!/usr/bin/python3
 """Select workstation hardware and change the host BlurCam feed."""
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 from workstation_actions import Actions
 from workstation_steps import vpn_tabs
-from workstation_controls import Audio, Display
+from workstation_controls import Audio
 from workstation_diagnostics import Diagnostics
 from workstation_power import Power
 
@@ -230,10 +229,6 @@ def main(profile):
                           "-f", "v4l2", "-i", device])
         return "Close the local preview when finished."
     button("Preview host BlurCam", preview)
-    box = page("Display")
-    bus = "org.kde.StatusNotifierItem.client_" + hashlib.sha256(domain.encode()).hexdigest()[:16]
-    display = Display(box, domain, Path(__file__).with_name("fit-vnc-window"), bus, saved.parent / "tray-resolution",
-                      cfg.get("secondary_display", ""))
     diag_page = page("Diagnostics")
     diagnostics = Diagnostics(diag_page, profile, cfg)
     for title, actions, checks in vpn_tabs(cfg):
@@ -242,7 +237,6 @@ def main(profile):
 
     def refresh_live():
         state = audio.vm_state
-        display.vm_state = state
         audio.refresh()
         if state == "running":
             active = devices(False)["camera"]
@@ -250,15 +244,10 @@ def main(profile):
         else:
             desc = "VM is off" if state == "shut off" else state
         camera_current.set_text("Current: " + desc)
-        display.refresh()
         if tabs.get_nth_page(tabs.get_current_page()) == diag_page:
             diagnostics.refresh()
 
     def on_state(state):
-        if display.vm_state == "running" and state != "running":
-            display.remember()
-        if state == "running" and display.vm_state in ("shut off", "in shutdown"):
-            display.after_boot()  # started or restarted while this window is open
         audio.vm_state = state
         try:
             refresh_live()

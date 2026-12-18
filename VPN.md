@@ -107,7 +107,7 @@ If the passt bridge restarts later, the NIC rejoins on its own (`reconnect-ms`).
 - **Remmina's "Send clipboard content as keystrokes"** left a key stuck in the guest, which then repeated it. To get a first script into a guest with no working clipboard, put it on a small ISO and swap it into a USB CD drive with `change cd2 file.iso raw` (eject first if Windows doesn't see the new disc).
 - **"Function not implemented" from libvirt.** After a long-running session, `virsh` failed on lock and token files with that error, and starting a guest failed. Restarting the session's `virtqemud` with no guests running fixed it. The daemon had a seccomp filter. The cause was not established.
 - **`virsh shutdown` can be ignored.** Windows didn't react to the ACPI request for four minutes. Shutting down from inside Windows worked.
-- **Display size after a one-off launch.** The guest came back at its default size. Running `tools/fit-vnc-window WIDTHxHEIGHT unix:$XDG_RUNTIME_DIR/DOMAIN-gpu.sock` set it again. The tray's *Fit to window* probably doesn't refit a viewer window it already fitted; not tested.
+- **Display size after a one-off launch.** The guest came back at its default size. Running `tools/fit-vnc-window WIDTHxHEIGHT unix:$XDG_RUNTIME_DIR/DOMAIN-gpu.sock` set it again.
 - **QEMU's `screendump` failed** to create files with "Function not implemented" in the same session, so no screenshots were available from QEMU while it was in that state.
 
 ## Other VPN clients
