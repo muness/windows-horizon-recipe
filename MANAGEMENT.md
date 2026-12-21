@@ -28,6 +28,17 @@ Reference scripts are in `examples/guest-management/`.
    ```
 5. `export GUEST_USER=<your Windows account name>` (it often differs from your Linux name; read it from the path in a PowerShell prompt) and try: `examples/guest-management/guest-ps some-script.ps1`.
 
+## The ordinary NIC on passt
+
+QEMU's user network does its work on QEMU's main thread, next to the display and audio. Set `passt = true` in the profile to give the ordinary NIC to [passt](https://passt.top/), a separate process, instead. Nothing changes in the guest: passt gets the user network's addresses (guest `10.0.2.15`, gateway `10.0.2.2` with the same MAC address, DNS `10.0.2.3`), so Windows sees the network it already knew and the firewall rule above still matches.
+
+- `tools/start-domain` starts passt as the user unit `horizon-net-DOMAIN` for that boot and swaps the NIC in the one-boot definition, at the same MAC and PCI address. The saved definition keeps the user network, which is what plain `virsh start` gives. passt ends when QEMU does, and the forwarded port closes with it.
+- The SSH forward becomes a passt option, fixed at start, still on host loopback only. `hostfwd_add` does not apply to that boot.
+- If passt does not start, that boot uses the user network and `start-domain` says so; `journalctl --user -u horizon-net-DOMAIN` has the reason.
+- IPv4 only. DNS queries to `10.0.2.3` go to the first nameserver in the host's `/etc/resolv.conf`.
+
+Tried on the reference guest: after a cold start on passt, Windows kept its address, gateway, DNS server and network profile, resolved names, reached the internet over TCP and ICMP, and answered the SSH forward five seconds after start. The forward listened on `127.0.0.1` only and closed when QEMU exited. It did not change how a VDI client's UDP transport behaved.
+
 ## Things that went wrong
 
 - **Don't type the script in.** Remmina's *Send clipboard content as keystrokes* left a key held down in the guest, so a letter repeated until the guest was reset. The CD swap needs no clipboard and no network.

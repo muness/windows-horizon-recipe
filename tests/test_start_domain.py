@@ -1,4 +1,4 @@
-"""Offline checks of start-domain's one-boot VPN NIC and SSH forward; no libvirt or guest needed."""
+"""Offline checks of start-domain's one-boot NICs and SSH forward; no libvirt or guest needed."""
 import importlib.machinery
 import importlib.util
 import json
@@ -97,6 +97,33 @@ class VpnNics(unittest.TestCase):
     def test_refuses_a_definition_with_more_than_one_nic(self):
         with self.assertRaisesRegex(ValueError, "exactly one"):
             sd.vpn_nics(definition(nics=2), self.cfg(("Work", self.socket)))
+
+
+class PasstNic(unittest.TestCase):
+    def test_nic_moves_to_the_socket_and_keeps_its_mac_and_slot(self):
+        root = definition()
+        sd.passt_nic(root, "/run/user/1000/demo-net.sock")
+        self.assertIsNone(root.find("devices/interface"))
+        flag, netdev, flag2, nic = [a.get("value") for a in root.findall(f"./{sd.Q}commandline/{sd.Q}arg")]
+        self.assertEqual((flag, flag2), ("-netdev", "-device"))
+        self.assertEqual(json.loads(netdev)["addr"], {"type": "unix", "path": "/run/user/1000/demo-net.sock"})
+        self.assertEqual(json.loads(nic), {"driver": "virtio-net-pci", "netdev": json.loads(netdev)["id"],
+                                           "mac": "52:54:00:b8:ea:18", "bus": "pci.1", "addr": "0x0"})
+
+    def test_ssh_is_forwarded_from_loopback_only_and_only_when_asked(self):
+        self.assertEqual(sd.passt_command("s", 2222)[-2:], ["--tcp-ports", "127.0.0.1/2222:22"])
+        self.assertNotIn("--tcp-ports", sd.passt_command("s", None))
+
+    def test_a_vpn_nic_added_first_keeps_its_own_mac_and_port(self):
+        with tempfile.TemporaryDirectory() as directory:
+            socket = Path(directory) / "vpn.sock"
+            socket.touch()
+            root = definition()
+            sd.vpn_nics(root, {"vpn": [{"name": "Work", "socket": str(socket)}]})
+            sd.passt_nic(root, "/run/user/1000/demo-net.sock")
+        devices = [json.loads(a.get("value")) for a in root.findall(f"./{sd.Q}commandline/{sd.Q}arg")[3::4]]
+        self.assertEqual([(d["mac"], d["bus"]) for d in devices],
+                         [("52:54:00:b8:ea:19", "pci.4"), ("52:54:00:b8:ea:18", "pci.1")])
 
 
 class SshForward(unittest.TestCase):

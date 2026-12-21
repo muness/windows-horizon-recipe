@@ -40,6 +40,10 @@ cpu_set = ""
 # (see MANAGEMENT.md).
 # management_ssh_port = 2222
 
+# Optional: at every start, run the ordinary NIC on passt instead of QEMU's user network. The
+# guest keeps the same addresses and the SSH forward above still works (see MANAGEMENT.md).
+# passt = true
+
 # Optional: one [[vpn]] entry per VPN you run on the host (see VPN.md). Use as many as you have.
 #   name     required; the controls window gets a tab titled "<name> VPN".
 #   socket   a passt socket that reaches this VPN: each start attaches one more NIC on it (for
