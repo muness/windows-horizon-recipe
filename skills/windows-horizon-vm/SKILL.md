@@ -41,8 +41,14 @@ virsh -c qemu:///session domstate DOMAIN
 
 ## Display
 
-After boot, QEMU and Remmina handle display sizing. The tray and Controls window do not set or
-restore a size. Only for a manual one-off change or a diagnostic:
+Nothing resizes the guest on its own. The Controls window's Display tab sets a size on request and can
+save it as the size Windows starts with (the saved definition's VirtIO display resolution, also kept in
+`tray-media.json` for `recipe render`).
+
+**Slow or blurry? Compare sizes before anything else.** The guest's size should equal the pixel size of
+the monitor showing the viewer (`hyprctl monitors -j`). Remmina scales a mismatch silently, and a guest
+larger than the monitor was the main cost when this VM felt slow. The rest of that diagnosis is in the
+`windows-horizon-vm-performance` skill. From a shell:
 
 ```sh
 tools/fit-vnc-window --current unix:/run/user/$UID/DOMAIN-gpu.sock     # read the size

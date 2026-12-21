@@ -16,6 +16,7 @@ from workstation_actions import Actions
 from workstation_steps import vpn_tabs
 from workstation_controls import Audio
 from workstation_diagnostics import Diagnostics
+from workstation_display import Display
 from workstation_power import Power
 
 Q = "{http://libvirt.org/schemas/domain/qemu/1.0}"
@@ -96,6 +97,23 @@ def main(profile):
                 settings["camera"] = opts.get("device", "")
         return settings
 
+    def inactive_definition():
+        root = ET.fromstring(run(*VIRSH, "dumpxml", "--inactive", domain))
+        if root.findtext("uuid") != expected_uuid:
+            raise ValueError("VM identity does not match the profile")
+        return root
+
+    def define(root):
+        with tempfile.NamedTemporaryFile(suffix=".xml") as f:
+            ET.ElementTree(root).write(f, encoding="utf-8")
+            f.flush()
+            run(*VIRSH, "define", "--validate", f.name)
+
+    def remember(values):
+        # `recipe render` reads these back, so a later render keeps what was saved here.
+        prefs = json.loads(saved.read_text()) if saved.exists() else {}
+        write(saved, json.dumps({**prefs, **values}) + "\n")
+
     stored = devices(True)
     win = Gtk.Window(title=cfg.get("launcher_name", domain) + " · Controls")
     outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
@@ -148,15 +166,10 @@ def main(profile):
 
     def save_devices():
         settings = selected_settings()
-        root = ET.fromstring(run(*VIRSH, "dumpxml", "--inactive", domain))
-        if root.findtext("uuid") != expected_uuid:
-            raise ValueError("VM identity does not match the profile")
+        root = inactive_definition()
         update_devices(root, settings)
-        with tempfile.NamedTemporaryFile(suffix=".xml") as f:
-            ET.ElementTree(root).write(f, encoding="utf-8")
-            f.flush()
-            run(*VIRSH, "define", "--validate", f.name)
-        write(saved, json.dumps(settings) + "\n")
+        define(root)
+        remember(settings)
         stored.update(settings)
         audio.saved.update(audio.picks())
         audio.refresh()
@@ -229,6 +242,8 @@ def main(profile):
                           "-f", "v4l2", "-i", device])
         return "Close the local preview when finished."
     button("Preview host BlurCam", preview)
+    display_page = page("Display")
+    display = Display(display_page, cfg, domain, inactive_definition, define, remember)
     diag_page = page("Diagnostics")
     diagnostics = Diagnostics(diag_page, profile, cfg)
     for title, actions, checks in vpn_tabs(cfg):
@@ -244,8 +259,13 @@ def main(profile):
         else:
             desc = "VM is off" if state == "shut off" else state
         camera_current.set_text("Current: " + desc)
-        if tabs.get_nth_page(tabs.get_current_page()) == diag_page:
+        show_tab(tabs.get_nth_page(tabs.get_current_page()))
+
+    def show_tab(panel):
+        if panel == diag_page:
             diagnostics.refresh()
+        elif panel == display_page:
+            display.refresh(audio.vm_state)
 
     def on_state(state):
         audio.vm_state = state
@@ -254,7 +274,7 @@ def main(profile):
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             status.set_text(str(exc))
 
-    tabs.connect("switch-page", lambda _, panel, __: diagnostics.refresh() if panel == diag_page else None)
+    tabs.connect("switch-page", lambda _, panel, __: show_tab(panel))
     Power(power_bar, profile, domain, expected_uuid, on_state, status.set_text)
     outer.add(status)
     ready = True

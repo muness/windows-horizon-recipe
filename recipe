@@ -198,9 +198,11 @@ def main():
         saved = directory / 'tray-media.json'
         if saved.exists():
             prefs = json.loads(saved.read_text())
-            cfg.update({key: prefs[key] for key in ('input', 'output')})
-            if not cfg.get('virtio_camera_socket'):
+            cfg.update({key: prefs[key] for key in ('input', 'output') if key in prefs})
+            if 'camera' in prefs and not cfg.get('virtio_camera_socket'):
                 cfg['camera'] = prefs['camera']
+            if prefs.get('display') and cfg.get('secondary_display'):
+                cfg['secondary_display'] = prefs['display']
         print(render(cfg, a.install_media))
         return
     display = subprocess.check_output([*VIRSH, 'vncdisplay', domain], text=True).strip()
