@@ -32,12 +32,14 @@ Reference scripts are in `examples/guest-management/`.
 
 QEMU's user network does its work on QEMU's main thread, next to the display and audio. Set `passt = true` in the profile to give the ordinary NIC to [passt](https://passt.top/), a separate process, instead. Nothing changes in the guest: passt gets the user network's addresses (guest `10.0.2.15`, gateway `10.0.2.2` with the same MAC address, DNS `10.0.2.3`), so Windows sees the network it already knew and the firewall rule above still matches.
 
-- `tools/start-domain` starts passt as the user unit `horizon-net-DOMAIN` for that boot and swaps the NIC in the one-boot definition, at the same MAC and PCI address. The saved definition keeps the user network, which is what plain `virsh start` gives. passt ends when QEMU does, and the forwarded port closes with it.
-- The SSH forward becomes a passt option, fixed at start, still on host loopback only. `hostfwd_add` does not apply to that boot.
-- If passt does not start, that boot uses the user network and `start-domain` says so; `journalctl --user -u horizon-net-DOMAIN` has the reason.
+- `tools/start-domain` installs and enables two user units in `~/.config/systemd/user`: the socket `horizon-net-DOMAIN.socket`, and `horizon-net-DOMAIN@.service`, which runs one passt for each QEMU that connects. It then swaps the NIC in the one-boot definition, at the same MAC and PCI address. The saved definition keeps the user network, which is what plain `virsh start` gives. passt ends when QEMU does, and the forwarded port closes with it.
+- The socket has to outlive the start because libvirt starts QEMU by itself too: it saves a running guest when the host shuts down and restores it at the next login. That QEMU still has the passt NIC, and without a listening socket the guest comes back with no network at all.
+- The SSH forward becomes a passt option, written into the service unit, still on host loopback only. `hostfwd_add` does not apply to that boot.
+- If passt is not installed or the socket does not start, that boot uses the user network and `start-domain` says so; `systemctl --user status horizon-net-DOMAIN.socket` has the reason.
+- A start with `passt` no longer set removes both units.
 - IPv4 only. DNS queries to `10.0.2.3` go to the first nameserver in the host's `/etc/resolv.conf`.
 
-Tried on the reference guest: after a cold start on passt, Windows kept its address, gateway, DNS server and network profile, resolved names, reached the internet over TCP and ICMP, and answered the SSH forward five seconds after start. The forward listened on `127.0.0.1` only and closed when QEMU exited. It did not change how a VDI client's UDP transport behaved.
+Tried on the reference guest: after a cold start on passt, Windows kept its address, gateway, DNS server and network profile, resolved names, reached the internet over TCP and ICMP, and answered the SSH forward five seconds after start. The forward listened on `127.0.0.1` only and closed when QEMU exited. It did not change how a VDI client's UDP transport behaved. A Windows guest saved and restored by libvirt with the socket listening came back with its session and its network. On a scratch domain, a restore got a new passt from the socket unit, and QEMU reconnected one second after a silent stand-in for passt was killed; that reconnect has not been tried with a running Windows guest.
 
 ## Things that went wrong
 

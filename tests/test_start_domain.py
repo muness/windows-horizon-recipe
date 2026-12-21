@@ -111,8 +111,8 @@ class PasstNic(unittest.TestCase):
                                            "mac": "52:54:00:b8:ea:18", "bus": "pci.1", "addr": "0x0"})
 
     def test_ssh_is_forwarded_from_loopback_only_and_only_when_asked(self):
-        self.assertEqual(sd.passt_command("s", 2222)[-2:], ["--tcp-ports", "127.0.0.1/2222:22"])
-        self.assertNotIn("--tcp-ports", sd.passt_command("s", None))
+        self.assertEqual(sd.passt_command("passt", 2222)[-2:], ["--tcp-ports", "127.0.0.1/2222:22"])
+        self.assertNotIn("--tcp-ports", sd.passt_command("passt", None))
 
     def test_a_vpn_nic_added_first_keeps_its_own_mac_and_port(self):
         with tempfile.TemporaryDirectory() as directory:

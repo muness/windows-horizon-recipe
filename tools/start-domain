@@ -7,17 +7,17 @@ With a profile (--profile) it also applies these optional features for this boot
   management_ssh_port  forward host 127.0.0.1:PORT to guest port 22 on the first NIC
                        (see MANAGEMENT.md)
   passt = true         run the first NIC on passt instead of QEMU's user network, with the same
-                       guest addresses (see MANAGEMENT.md); if passt does not start, the user
-                       network is used with a note
+                       guest addresses (see MANAGEMENT.md); installs a socket unit that starts
+                       passt for each QEMU, and falls back to the user network with a note
 The saved libvirt definition is never edited.
 """
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -129,10 +129,11 @@ def ssh_port(cfg):
     return port
 
 
-def passt_command(socket_path, port):
+def passt_command(passt, port):
+    # QEMU's connection arrives from the socket unit as fd 3, and passt ends when QEMU closes it.
     # The addresses, and the gateway's MAC, are the ones QEMU's user network presents. Windows
     # then sees the network it already knows and the guest's SSH firewall rule still matches.
-    command = ['passt', '--foreground', '--one-off', '--ipv4-only', '--socket', socket_path,
+    command = [passt, '--foreground', '--fd', '3', '--ipv4-only',
                '--address', '10.0.2.15', '--netmask', '24', '--gateway', '10.0.2.2',
                '--mac-addr', '52:55:0a:00:02:02', '--dns-forward', '10.0.2.3',
                '--no-dhcp-search', '--mtu', '1500']
@@ -141,29 +142,66 @@ def passt_command(socket_path, port):
     return command
 
 
-def stop_passt(unit):
-    subprocess.run(['systemctl', '--user', 'stop', unit], capture_output=True)
+def passt_units(name, passt, port):
+    """The user units that give each QEMU of this VM its own passt, as {file name: text}."""
+    return {
+        f'horizon-net-{name}.socket': f"""[Unit]
+Description=Network socket of VM {name} (passt)
+
+[Socket]
+ListenStream=%t/{name}-net.sock
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+""",
+        f'horizon-net-{name}@.service': f"""[Unit]
+Description=passt for VM {name}
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart={' '.join(passt_command(passt, port))}
+""",
+    }
+
+
+def unit_directory():
+    return os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'systemd', 'user')
 
 
 def start_passt(name, port):
-    """Run passt for this boot as its own user unit. Returns (unit, socket path or None)."""
-    unit = f'horizon-net-{name}'
+    """Install and start the socket QEMU reaches passt through. Returns (unit, socket path or None).
+
+    An enabled socket unit and not a passt started here: libvirt also starts QEMU by itself, when it
+    restores a guest it saved at host shutdown, and that QEMU has to find the socket as well.
+    """
+    unit = f'horizon-net-{name}.socket'
+    passt = shutil.which('passt')
+    if not passt:
+        return unit, None
+    directory = unit_directory()
+    os.makedirs(directory, exist_ok=True)
+    for file, text in passt_units(name, passt, port).items():
+        with open(os.path.join(directory, file), 'w') as f:
+            f.write(text)
+    subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True)
+    started = subprocess.run(['systemctl', '--user', 'enable', '--now', unit], capture_output=True)
     socket_path = os.path.join(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'), f'{name}-net.sock')
-    # A unit left by a start that failed later would still hold the socket and the port.
-    stop_passt(unit)
-    if os.path.lexists(socket_path):
-        os.unlink(socket_path)
-    # Its own unit, because the caller may be a short-lived service. --one-off ends it with QEMU,
-    # which also closes the forwarded port.
-    launched = subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--unit', unit, '--',
-                               *passt_command(socket_path, port)], capture_output=True)
-    deadline = time.monotonic() + 5
-    while launched.returncode == 0 and time.monotonic() < deadline:
-        if os.path.exists(socket_path):
-            return unit, socket_path
-        time.sleep(0.05)
-    stop_passt(unit)
-    return unit, None
+    return unit, socket_path if started.returncode == 0 and os.path.exists(socket_path) else None
+
+
+def remove_passt(name):
+    """Take the units away again once the profile no longer asks for passt."""
+    files = [os.path.join(unit_directory(), file) for file in passt_units(name, '', None)]
+    if any(os.path.exists(file) for file in files):
+        subprocess.run(['systemctl', '--user', 'disable', '--now', f'horizon-net-{name}.socket'], capture_output=True)
+        for file in files:
+            if os.path.exists(file):
+                os.unlink(file)
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True)
 
 
 def passt_nic(root, socket_path):
@@ -171,7 +209,8 @@ def passt_nic(root, socket_path):
     devices = root.find('devices')
     nic = devices.find('interface')
     address = nic.find('address')
-    netdev = {'type': 'stream', 'id': 'passtnet0', 'server': False,
+    # reconnect-ms gets the NIC a fresh passt from the socket unit if its passt ever dies.
+    netdev = {'type': 'stream', 'id': 'passtnet0', 'server': False, 'reconnect-ms': 1000,
               'addr': {'type': 'unix', 'path': socket_path}}
     device = {'driver': 'virtio-net-pci', 'netdev': 'passtnet0', 'mac': nic.find('mac').get('address'),
               'bus': f"pci.{int(address.get('bus'), 16)}", 'addr': hex(int(address.get('slot'), 16))}
@@ -205,7 +244,7 @@ def start(domain, cfg=None):
         vpn_changed, vpn_notes = vpn_nics(root, cfg)
         modified = modified or vpn_changed
         notes.extend(vpn_notes)
-        passt_unit = None
+        on_passt = False
         if cfg.get('passt'):
             nic = root.find('devices/interface')
             if nic is None or nic.get('type') != 'user':
@@ -213,26 +252,23 @@ def start(domain, cfg=None):
             unit, socket_path = start_passt(root.find('name').text, ssh_port(cfg))
             if socket_path:
                 passt_nic(root, socket_path)
-                passt_unit = unit
+                on_passt = True
                 modified = True
             else:
-                notes.append(f"passt did not start (journalctl --user -u {unit}); "
+                notes.append(f"passt is not available (systemctl --user status {unit}); "
                              "this boot uses QEMU's user network")
+        else:
+            remove_passt(root.find('name').text)
         if modified:
             with tempfile.NamedTemporaryFile(suffix='.xml') as f:
                 ET.ElementTree(root).write(f, encoding='utf-8')
                 f.flush()
-                try:
-                    subprocess.run([*V, 'create', '--validate', f.name], check=True)
-                except subprocess.CalledProcessError:
-                    if passt_unit:
-                        stop_passt(passt_unit)
-                    raise
+                subprocess.run([*V, 'create', '--validate', f.name], check=True)
         else:
             subprocess.run([*V, 'start', domain], check=True)
         if notes:
             print('; '.join(notes), file=sys.stderr)
-        if not passt_unit:
+        if not on_passt:
             # On passt the forward is one of its options, set when it started.
             forward_ssh(domain, cfg)
     elif state != 'running':

@@ -68,10 +68,13 @@ examples/guest-management/insert-iso DOMAIN cd2 FILE...     # files in as a CD l
 - **Send a `.ps1` file, never an inline command.** Quoting through ssh into Windows PowerShell breaks.
 - The forward lives in the QEMU process: after a cold start `start-domain` re-adds it; for a guest started
   another way add it with `virsh ... qemu-monitor-command DOMAIN --hmp 'hostfwd_add hostnet0 tcp:127.0.0.1:PORT-:22'`.
-- With `passt = true` in the profile, `start-domain` runs the ordinary NIC on passt (user unit
-  `horizon-net-DOMAIN`) and the forward is one of passt's options, fixed for that boot: `hostfwd_add` does
-  not apply. If passt did not start, the boot is on the user network and `journalctl --user -u
-  horizon-net-DOMAIN` has the reason.
+- With `passt = true` in the profile, `start-domain` runs the ordinary NIC on passt and the forward is one
+  of passt's options: `hostfwd_add` does not apply. The enabled user unit `horizon-net-DOMAIN.socket` starts
+  one passt (`horizon-net-DOMAIN@…`) per QEMU, including a QEMU libvirt restores after a host reboot.
+- **Guest has no network at all on a passt boot:** `virsh ... qemu-monitor-command DOMAIN --hmp 'info network'`
+  shows `passtnet0` with a connect error when QEMU started without that socket listening. Start the socket
+  (`systemctl --user start horizon-net-DOMAIN.socket`), then `virsh ... managedsave DOMAIN` and
+  `virsh ... start DOMAIN`: the restored QEMU connects and Windows keeps its session.
 - A scheduled task that must run in the signed-in session needs the account's **SID** as principal.
 - `New-NetRoute -PolicyStore PersistentStore` is rejected; use the default store and a startup task.
 - Copy larger files with `scp` using the same key and port as `guest-ps`.
