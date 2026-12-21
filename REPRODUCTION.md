@@ -5,7 +5,7 @@
 | Bring or decide | What the working installation used |
 |---|---|
 | Host | ARM64 Linux with KVM access for the desktop user, session libvirt, swtpm, PipeWire/WirePlumber, a graphical systemd user session and Remmina VNC. Hyprland provides focus reuse and fit-to-window. |
-| Compute and storage | Four vCPUs, about 8 GiB guest RAM and a 100 GiB sparse disk. Allow space for Windows updates and, separately, approximately guest RAM size for a disk save. The reference host pins vCPUs to cores 4–11; use the optional CPU set only after checking your host topology. |
+| Compute and storage | Four vCPUs (`vcpus` in the profile sets another count), about 8 GiB guest RAM and a 100 GiB sparse disk. Allow space for Windows updates and, separately, approximately guest RAM size for a disk save. The reference host pins vCPUs to cores 4–11; use the optional CPU set only after checking your host topology. |
 | Firmware and QEMU | AArch64 EDK2 code **and a matching blank VARS file**. On the reference host these were extracted from the edk2-aarch64 package. The stock emulator offers virt-11.1, and the camera-enabled build offers virt-11.2. Use an exact machine type supported by the chosen binary and keep it stable once installed. |
 | Installation media | Bootable Windows 11 ARM64 media, activation entitlement, signed Windows 11 ARM64 VirtIO drivers, and optionally a third read-only ISO for scripts and client software. |
 | Client onboarding | Confirm Windows ARM endpoint support, access credentials, the VPN group URL, MFA method, broker URL, certificate enrollment/trust chain, endpoint posture requirements and the approved Horizon/Zoom plugin pair with the client. Some organizations supply a different VPN or require managed devices. |

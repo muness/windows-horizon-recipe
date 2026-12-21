@@ -33,6 +33,8 @@ tools_iso = ""
 keep_support_media = false
 # Optional CPU affinity. Choose IDs from this host's lscpu output.
 cpu_set = ""
+# Optional vCPU count; four without it. Applied by render, so redefine the domain after a change.
+# vcpus = 6
 
 # Optional: forward this host loopback port to the guest's SSH on the first NIC at every start
 # (see MANAGEMENT.md).

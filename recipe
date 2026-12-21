@@ -41,6 +41,8 @@ def render(cfg, install):
         mac = bytes.fromhex('525400') + uuid.UUID(identity.read_text().strip()).bytes[-3:]
         ET.SubElement(root.find('devices/interface'), 'mac', address=mac.hex(':'))
     root.find('os/type').set('machine', cfg['machine'])
+    if cfg.get('vcpus'):
+        root.find('vcpu').text = str(cfg['vcpus'])
     if cfg.get('cpu_set'):
         root.find('vcpu').set('cpuset', cfg['cpu_set'])
     if cfg.get('ramfb', False):
