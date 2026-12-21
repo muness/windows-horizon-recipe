@@ -1,0 +1,33 @@
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -578,13 +578,27 @@ static void virtio_gpu_transfer_to_host_2d(VirtIOGPU *g,
+     img_data = pixman_image_get_data(res->image);
+ 
+     if (t2d.r.x || t2d.r.width != pixman_image_get_width(res->image)) {
++        /*
++         * Rows are read at increasing offsets, so step through the backing
++         * entries once. Letting iov_to_buf() skip from the start of the list
++         * for every row made each update cost rows * entries.
++         */
++        const struct iovec *iov = res->iov;
++        unsigned int iov_cnt = res->iov_cnt;
++
++        src_offset = t2d.offset;
+         for (h = 0; h < t2d.r.height; h++) {
+-            src_offset = t2d.offset + stride * h;
+             dst_offset = (t2d.r.y + h) * stride + (t2d.r.x * bpp);
+ 
+-            iov_to_buf(res->iov, res->iov_cnt, src_offset,
++            while (iov_cnt && src_offset >= iov->iov_len) {
++                src_offset -= iov->iov_len;
++                iov++;
++                iov_cnt--;
++            }
++            iov_to_buf(iov, iov_cnt, src_offset,
+                        (uint8_t *)img_data + dst_offset,
+                        t2d.r.width * bpp);
++            src_offset += stride;
+         }
+     } else {
+         src_offset = t2d.offset;

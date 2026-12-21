@@ -106,6 +106,8 @@ mkdir build && cd build
   --enable-vnc --enable-opengl --enable-virglrenderer --enable-spice-protocol \
   --enable-vhost-user --disable-docs --disable-werror
 ninja qemu-system-aarch64
+# The VNC console needs the keymaps as well; without them QEMU exits with "could not find keymap file".
+ninja $(ninja -t targets all | grep -o '^pc-bios/keymaps/[^:]*')
 ./qemu-system-aarch64 -device help | grep '"usb-video"'
 ./qemu-system-aarch64 -machine none -videodev help
 ```
@@ -114,11 +116,15 @@ Set `emulator` to that binary, clear `virtio_camera_socket` and set `camera` to 
 
 **Guest-to-host clipboard in Remmina.** QEMU's VNC server sends the guest's clipboard only to clients that use the VNC extended clipboard pseudo-encoding, and Remmina doesn't, so copy and paste worked host to guest only. `patches/clipboard/qemu-vnc-legacy-clipboard.patch` makes QEMU relay the guest's text to such clients with the original `ServerCutText` message (Latin-1; other characters become `?`). Apply it in the same QEMU tree before building: `git apply patches/clipboard/qemu-vnc-legacy-clipboard.patch`. [Details](MANAGEMENT.md#clipboard).
 
+**Screen updates at high resolutions.** For an update narrower than the screen, QEMU's VirtIO GPU searched the guest framebuffer's page list from the start for every row. On the reference guest at 5120×2160 that took about half a core of QEMU's main thread, which also serves the user network, audio and input. `patches/display/qemu-virtio-gpu-partial-transfer.patch` goes through the list once per update and copies the same bytes: a nearly full-frame update at that size took 2.7 ms instead of 16.6 ms in a test of the loop alone. Apply it in the same QEMU tree before building: `git apply patches/display/qemu-virtio-gpu-partial-transfer.patch`.
+
 **USB camera.** To build the camera-enabled QEMU for this guest, clone `https://github.com/steelbrain/qemu-reims-vgpu`, check out `d9f7889ea4c3615377a4c4d36d79a43dcc5cfa29`, and apply `patches/camera/qemu-usb-video.patch` from this repo. In an empty build directory inside that checkout run:
 
 ```sh
 ../configure --target-list=aarch64-softmmu --enable-kvm --disable-pvg --enable-gnutls --enable-vnc --disable-docs --disable-werror
 ninja qemu-system-aarch64
+# The VNC console needs the keymaps as well; without them QEMU exits with "could not find keymap file".
+ninja $(ninja -t targets all | grep -o '^pc-bios/keymaps/[^:]*')
 ./qemu-system-aarch64 -device help | grep usb-video
 ./qemu-system-aarch64 -audiodev help
 ```
