@@ -1,0 +1,37 @@
+#!/usr/bin/bash
+# Where the CPU goes while the VM is in use: per process inside Windows and per QEMU thread on
+# the host, over the same period, in percent of one core. Read-only.
+# Usage: vm-usage DOMAIN [SECONDS]      (default 120; needs guest-ps set up as in MANAGEMENT.md)
+#
+# Host rows: "main loop" is QEMU's own work (display copies, the user network, audio), "vCPUs" is
+# Windows itself, "vnc_worker" and "remmina" are the viewer path.
+# guest-ps prints nothing until the guest script ends.
+set -euo pipefail
+domain=${1:?Usage: vm-usage DOMAIN [SECONDS]}
+seconds=${2:-120}
+here=$(dirname "$(realpath "$0")")
+guest_ps=$(command -v guest-ps || echo "$here/../guest-management/guest-ps")
+pid=$(pgrep -f "guest=$domain[, ]" | head -1) || { echo "No running QEMU for $domain" >&2; exit 1; }
+
+snap() {
+    local task
+    for task in /proc/"$pid"/task/*; do
+        # A thread name may hold spaces ("CPU 0/KVM"), so count fields after the closing bracket.
+        echo "$(sed -E "s/^CPU [0-9]+\/KVM$/vCPUs/; s/^worker$/workers/" "$task/comm" |
+                { [[ ${task##*/} == "$pid" ]] && echo 'main loop' || cat; })|$(sed 's/.*) //' "$task/stat" | awk '{print $12 + $13}')"
+    done
+    for task in $(pgrep -x remmina || true); do
+        echo "remmina|$(sed 's/.*) //' /proc/"$task"/stat | awk '{print $12 + $13}')"
+    done
+}
+
+before=$(snap)
+start=$(date +%s)
+"$guest_ps" "$here/guest-usage.ps1" -Seconds "$seconds"
+after=$(snap)
+elapsed=$(($(date +%s) - start))
+echo "host over ${elapsed}s:"
+awk -F'|' -v hz="$(getconf CLK_TCK)" -v s="$elapsed" '
+    NR == FNR { a[$1] += $2; next } { b[$1] += $2 }
+    END { for (k in b) if ((b[k] - a[k]) / hz / s * 100 >= 0.5) printf "  %-12s %4.0f%%\n", k, (b[k] - a[k]) / hz / s * 100 }
+' <(echo "$before") <(echo "$after") | sort -t'%' -k1.15 -nr
