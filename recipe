@@ -28,6 +28,24 @@ def option(value):
     return value.replace(',', ',,')
 
 
+def disable_cow(directory):
+    # Mark the VM directory NOCOW on Btrfs before creating windows.qcow2 so VM disk
+    # writes do not amplify copy-on-write/compression writeback. Harmless on other
+    # filesystems where chattr +C is unsupported.
+    chattr = shutil.which('chattr')
+    if not chattr:
+        return
+    result = subprocess.run([chattr, '+C', str(directory)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if result.returncode != 0:
+        stat = shutil.which('stat')
+        if stat:
+            fstype = subprocess.run([stat, '-f', '-c', '%T', str(directory)],
+                                    capture_output=True, text=True, check=False)
+            if fstype.returncode == 0 and fstype.stdout.strip() == 'btrfs':
+                print(f'warning: failed to set NOCOW (+C) on Btrfs directory {directory}', file=os.sys.stderr)
+
+
 def render(cfg, install):
     root = ET.parse(ROOT / 'domain.xml.in').getroot()
     directory = Path(path(cfg['directory']))
@@ -190,6 +208,7 @@ def main():
             parser.error(f'Domain {domain} already exists')
         # Exclusive creation protects existing guests and firmware state.
         directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        disable_cow(directory)
         (directory / 'domain.uuid').write_text(str(uuid.uuid4()))
         shutil.copyfile(path(cfg['vars_template']), directory / ('vars.json' if cfg.get('protected_uefi_vars') else 'vars.fd'))
         subprocess.run(['qemu-img', 'create', '-f', 'qcow2', directory / 'windows.qcow2', '100G'], check=True)
