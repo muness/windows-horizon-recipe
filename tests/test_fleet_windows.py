@@ -494,8 +494,10 @@ class FleetWindows(unittest.TestCase):
                 fw.audio_endpoints(REMOTE)
 
     def test_no_camera_fallback_or_unsupported_modes(self):
+        fw.camera_modes(CAMERA.replace('640/360', '1280/720').replace('640x360', '1280x720')
+                        .replace('15.000', '30.000'), LABEL)
         for old, new in [('v4l2 loopback', 'uvcvideo'), (LABEL, 'BlurCam'), ('NV12', 'YUYV'),
-                         ('640x360', '1280x720'), ('15.000', '30.000')]:
+                         ('640x360', '1280x720'), ('640/360', '1920/1080'), ('15.000', '60.000')]:
             with self.subTest(old=old), self.assertRaises(ValueError):
                 fw.camera_modes(CAMERA.replace(old, new), LABEL)
         self.start.blurcam = '/dev/video10'

@@ -2994,11 +2994,11 @@ index 0000000000..43e51321b5
 +type_init(register_types);
 diff --git a/video/meson.build b/video/meson.build
 new file mode 100644
-index 0000000000..daa2795ba9
+index 0000000000..89417ef1f0
 --- /dev/null
 +++ b/video/meson.build
 @@ -0,0 +1,9 @@
-+camera_jpeg = dependency('libturbojpeg', version: '>=3.0', required: false)
++camera_jpeg = dependency('libturbojpeg', version: '>=2.0', required: false)
 +camera_scale = dependency('libswscale', required: false)
 +camera_avutil = dependency('libavutil', required: false)
 +camera_deps = []
@@ -3009,10 +3009,10 @@ index 0000000000..daa2795ba9
 +system_ss.add(files('video.c', 'v4l2.c'), camera_deps)
 diff --git a/video/v4l2.c b/video/v4l2.c
 new file mode 100644
-index 0000000000..dbbb91576e
+index 0000000000..e0bc9612d9
 --- /dev/null
 +++ b/video/v4l2.c
-@@ -0,0 +1,865 @@
+@@ -0,0 +1,927 @@
 +#include "qemu/osdep.h"
 +#include "qapi/error.h"
 +#include "qapi/qmp/qerror.h"
@@ -3027,6 +3027,8 @@ index 0000000000..dbbb91576e
 +#include <turbojpeg.h>
 +#include <libswscale/swscale.h>
 +#endif
++
++#define CAMERA_JPEG_QUALITY 78
 +
 +#define TYPE_VIDEODEV_V4L2 TYPE_VIDEODEV"-v4l2"
 +
@@ -3231,9 +3233,17 @@ index 0000000000..dbbb91576e
 +
 +        for (v4l2_frmsz.index = 0; ioctl(vv->fd, VIDIOC_ENUM_FRAMESIZES, &v4l2_frmsz) == 0; v4l2_frmsz.index++) {
 +
++            bool hd = false;
++#ifdef OMVM_CAMERA_JPEG
++            /* 720p only reaches the guest as MJPEG; raw copies are dropped below. */
++            hd = mode->pixelformat != QEMU_VIDEO_PIX_FMT_YUYV &&
++                 v4l2_frmsz.discrete.width == 1280 &&
++                 v4l2_frmsz.discrete.height == 720;
++#endif
 +            if (v4l2_frmsz.type != V4L2_FRMSIZE_TYPE_DISCRETE ||
-+                v4l2_frmsz.discrete.width != 640 ||
-+                (v4l2_frmsz.discrete.height != 480 && v4l2_frmsz.discrete.height != 360)) {
++                (!hd && (v4l2_frmsz.discrete.width != 640 ||
++                         (v4l2_frmsz.discrete.height != 480 &&
++                          v4l2_frmsz.discrete.height != 360)))) {
 +                continue;
 +            }
 +
@@ -3322,7 +3332,7 @@ index 0000000000..dbbb91576e
 +        for (int j = 0; j < mode->nframesize; ) {
 +            frmsz = &mode->framesizes[j];
 +            int kept = 0;
-+            for (int k = 0; k < frmsz->nframerate; k++) {
++            for (int k = 0; frmsz->width <= 640 && k < frmsz->nframerate; k++) {
 +                VideoFramerate rate = frmsz->framerates[k];
 +                if (rate.denominator <= 15ULL * rate.numerator) {
 +                    frmsz->framerates[kept++] = rate;
@@ -3606,10 +3616,64 @@ index 0000000000..dbbb91576e
 +}
 +
 +#ifdef OMVM_CAMERA_JPEG
++/*
++ * TurboJPEG 3 and 2.x adapters. TJ_NUMINIT is only defined by 3.x headers
++ * (TJINIT_COMPRESS is an enumerator there, invisible to the preprocessor).
++ */
++static tjhandle video_v4l2_jpeg_init(void)
++{
++#ifdef TJ_NUMINIT
++    tjhandle encoder = tj3Init(TJINIT_COMPRESS);
++
++    if (encoder &&
++        (tj3Set(encoder, TJPARAM_QUALITY, CAMERA_JPEG_QUALITY) < 0 ||
++         tj3Set(encoder, TJPARAM_SUBSAMP, TJSAMP_420) < 0)) {
++        tj3Destroy(encoder);
++        return NULL;
++    }
++    return encoder;
++#else
++    return tjInitCompress();
++#endif
++}
++
++/* *jpeg must be NULL on entry; the caller frees it even on failure. */
++static bool video_v4l2_jpeg_compress(tjhandle encoder, const uint8_t *rgb,
++                                     int width, int pitch, int height,
++                                     uint8_t **jpeg, size_t *jpeg_size)
++{
++#ifdef TJ_NUMINIT
++    return tj3Compress8(encoder, rgb, width, pitch, height, TJPF_RGB,
++                        jpeg, jpeg_size) == 0;
++#else
++    unsigned long size = 0;
++
++    if (tjCompress2(encoder, rgb, width, pitch, height, TJPF_RGB, jpeg, &size,
++                    TJSAMP_420, CAMERA_JPEG_QUALITY, TJFLAG_FASTDCT) != 0) {
++        return false;
++    }
++    *jpeg_size = size;
++    return true;
++#endif
++}
++
++static void video_v4l2_jpeg_free(uint8_t *jpeg)
++{
++#ifdef TJ_NUMINIT
++    tj3Free(jpeg);
++#else
++    tjFree(jpeg);
++#endif
++}
++
 +static void video_v4l2_clear_encoder(V4l2Videodev *vv)
 +{
 +    if (vv->jpeg_encoder) {
++#ifdef TJ_NUMINIT
 +        tj3Destroy(vv->jpeg_encoder);
++#else
++        tjDestroy(vv->jpeg_encoder);
++#endif
 +        vv->jpeg_encoder = NULL;
 +    }
 +    if (vv->color_converter) {
@@ -3638,13 +3702,11 @@ index 0000000000..dbbb91576e
 +    vv->color_converter = sws_getContext(pix->width, pix->height, AV_PIX_FMT_NV12,
 +                                        pix->width, pix->height, AV_PIX_FMT_RGB24,
 +                                        SWS_FAST_BILINEAR, NULL, NULL, NULL);
-+    vv->jpeg_encoder = tj3Init(TJINIT_COMPRESS);
++    vv->jpeg_encoder = video_v4l2_jpeg_init();
 +    if (!vv->color_converter || !vv->jpeg_encoder ||
 +        sws_setColorspaceDetails(vv->color_converter, coeffs,
 +                                pix->quantization == V4L2_QUANTIZATION_FULL_RANGE,
-+                                coeffs, 1, 0, 1 << 16, 1 << 16) < 0 ||
-+        tj3Set(vv->jpeg_encoder, TJPARAM_QUALITY, 78) < 0 ||
-+        tj3Set(vv->jpeg_encoder, TJPARAM_SUBSAMP, TJSAMP_420) < 0) {
++                                coeffs, 1, 0, 1 << 16, 1 << 16) < 0) {
 +        video_v4l2_clear_encoder(vv);
 +        vd_error_setg(vd, errp, "could not initialize camera JPEG encoder");
 +        return VIDEODEV_RC_ERROR;
@@ -3672,9 +3734,9 @@ index 0000000000..dbbb91576e
 +
 +    if (sws_scale(vv->color_converter, input, in_stride, 0, height,
 +                  output, out_stride) != height ||
-+        tj3Compress8(vv->jpeg_encoder, vv->rgb, width, out_stride[0], height,
-+                     TJPF_RGB, &meta->jpeg, &jpeg_size) < 0) {
-+        tj3Free(meta->jpeg);
++        !video_v4l2_jpeg_compress(vv->jpeg_encoder, vv->rgb, width, out_stride[0],
++                                  height, &meta->jpeg, &jpeg_size)) {
++        video_v4l2_jpeg_free(meta->jpeg);
 +        return false;
 +    }
 +    frame->data = meta->jpeg;
@@ -3827,7 +3889,7 @@ index 0000000000..dbbb91576e
 +    }
 +
 +#ifdef OMVM_CAMERA_JPEG
-+    tj3Free(meta->jpeg);
++    video_v4l2_jpeg_free(meta->jpeg);
 +#endif
 +    g_free(vd->current_frame);
 +    vd->current_frame = NULL;

@@ -343,20 +343,20 @@ def bind_audio(conn, args):
 
 
 def camera_modes(text, label):
-    # The recipe's raw USB transport supports discrete NV12 up to 15 fps.
-    # Do not assume the optional JPEG encoder is present.
+    # Recipe USB video sends raw NV12 only up to 640 wide and 15 fps. 720p and faster
+    # rates need the emulator's JPEG encoder; without it QEMU refuses the camera at boot.
     for key, value in [('Driver name', r'v4l2 ?loopback'), ('Card type', re.escape(label)),
-                       ('Pixel Format', "'NV12'.*"), ('Width/Height', '640/(360|480)')]:
+                       ('Pixel Format', "'NV12'.*"), ('Width/Height', '(640/(360|480)|1280/720)')]:
         if not re.search(rf'^\s*{key}\s*:\s*{value}\s*$', text, re.M):
-            raise ValueError('Expected the selected workspace BlurCam NV12 loopback at 640x360 or 640x480')
-    size = re.search(r'Width/Height\s*:\s*640/(360|480)', text)[1]
+            raise ValueError('Expected the selected workspace BlurCam NV12 loopback at 640x360, 640x480 or 1280x720')
+    size = 'x'.join(re.search(r'Width/Height\s*:\s*(\d+)/(\d+)', text).groups())
     section = re.split(r"\[\d+\]: 'NV12'", text)
     if len(section) == 2:
         fmt = re.split(r"\[\d+\]: '", section[1])[0]
-        mode = fmt.partition('Size: Discrete 640x' + size)[2].split('Size:')[0]
-        if any(0 < float(fps) <= 15 for fps in re.findall(r'Interval: Discrete .*?\(([0-9.]+) fps\)', mode)):
+        mode = fmt.partition(f'Size: Discrete {size}')[2].split('Size:')[0]
+        if any(0 < float(fps) <= 30 for fps in re.findall(r'Interval: Discrete .*?\(([0-9.]+) fps\)', mode)):
             return
-    raise ValueError('Need a discrete NV12 mode at 15 fps or less for recipe USB video')
+    raise ValueError('Need a discrete NV12 mode at 30 fps or less for recipe USB video')
 
 
 def attach_cd(devices, target, path, digest, *, tools=False):
@@ -551,7 +551,7 @@ def main():
     boot.add_argument('--occ', action='store_true', help='require the live, host-local OCC passt bridge for this boot')
     boot.add_argument('--audio', nargs='?', const='duplex', choices=AUDIO_ROLES,
                       help='allowed private audio directions for this boot; no links until bind-audio')
-    boot.add_argument('--blurcam', help='dedicated /dev/videoN labelled BlurCam.<sha256(workspace)[:16]>, active NV12 640x360 or 640x480 at <=15fps')
+    boot.add_argument('--blurcam', help='dedicated /dev/videoN labelled BlurCam.<sha256(workspace)[:16]>, active NV12 640x360, 640x480 or 1280x720 at <=30fps')
     boot.add_argument('--rdev', type=int, help='decimal st_rdev from the same Screenferry camera pin')
     args = parser.parse_args()
     if (not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,126}', args.domain)
