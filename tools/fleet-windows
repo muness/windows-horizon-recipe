@@ -1,0 +1,585 @@
+#!/usr/bin/python3
+"""Provision a new x64 Windows 11 session guest on the delegated SSH host.
+
+Run as the same unprivileged account that serves Screenferry. Paths are local
+on that host. Use a trusted, pinned x64 ISO or an immutable, generalized,
+UEFI/SATA-ready x64 Windows 11 qcow2 template (no BitLocker/TPM dependency),
+or --empty to exercise firmware before the installer is available.
+New definitions type through a USB keyboard, with no PS/2 controller, S3 or S4.
+Define does not boot. Use start --check-only to check the saved definition
+and requested prerequisites before taking Windows offline. This does not
+reserve devices. Start repeats the checks for an explicit cold boot; --install
+and --tools-iso mount only for that boot. Complete setup and licensing by hand.
+The ordinary internet NIC is permanent. --occ adds a second NIC only for
+this boot and requires the host's current OCC tunnel and passt listener.
+No guest credentials, management forwards, recording or desktop audio defaults.
+For audio, run host/fleet_pipewire.py WORKSPACE and join Screenferry audio
+on this account first. Start with --audio speaker, --audio mic or --audio
+(duplex). Once the guest streams appear, use bind-audio or unbind-audio
+with --role speaker, mic or duplex. The boot selection limits which roles
+can be linked. Keep fleet-windows-pipewire.conf beside this tool for
+guest playback in a private tools directory (0700, no writable group or
+world parent). No automatic reconnection. Call Memory remains separate.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import uuid
+import xml.etree.ElementTree as ET
+
+URI = 'qemu:///session'
+Q = '{http://libvirt.org/schemas/domain/qemu/1.0}'
+SF = '{urn:screenferry:fleet-windows:1}'
+ET.register_namespace('qemu', Q[1:-1])
+ET.register_namespace('sf', SF[1:-1])
+# With IRQ12 unrouted, an unread mouse byte blocked the shared PS/2 keyboard.
+# The trigger is unknown. libvirt 10.0 lacks <ps2 state='off'/>, so this pair
+# is the only QEMU argument a definition may save.
+NO_I8042 = ('-machine', 'i8042=off')
+
+
+def output(*argv):
+    return subprocess.check_output(argv, text=True, env={**os.environ, 'LC_ALL': 'C'},
+                                   stdin=subprocess.DEVNULL, timeout=120)
+
+
+def trusted_path(value, *, pool=False):
+    path = Path(value)
+    if (not path.is_absolute() or not value.isprintable()
+            or str(path.resolve(strict=True)) != value):
+        raise ValueError('Use an absolute canonical local path without symlinks')
+    uid = os.getuid()
+    for parent in path.parents:
+        info = parent.stat()
+        sticky = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+        if info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not sticky):
+            raise ValueError(f'Untrusted parent directory: {parent}')
+    info = path.stat()
+    if pool:
+        if info.st_uid != uid or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+            raise ValueError('Use a private pool directory owned by the session user (0700)')
+    elif (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, uid)
+          or info.st_mode & 0o022 or not os.access(path, os.R_OK)):
+        raise ValueError(f'Expected a trusted, readable regular file: {path}')
+    return path
+
+
+def check_iso(source, digest, *, tools=False):
+    if not digest or not re.fullmatch('[0-9a-fA-F]{64}', digest):
+        raise ValueError('Supply a trusted SHA-256 for each ISO')
+    with source.open('rb') as file:
+        if hashlib.file_digest(file, 'sha256').hexdigest() != digest.lower():
+            raise ValueError(f'ISO SHA-256 mismatch: {source}')
+    # Microsoft installation media may use UDF rather than ISO9660.
+    listing = output(shutil.which('7zz') or '7z', 'l', '-ba', '-slt', str(source))
+    files = {line[7:].lower().replace('\\', '/') for line in listing.splitlines() if line.startswith('Path = ')}
+    if files.intersection({'autounattend.xml', 'unattend.xml', 'sources/unattend.xml'}):
+        raise ValueError('Refusing unattended Windows setup media')
+    if tools:
+        if not files or any(name.startswith(('efi/boot/', '[boot]/')) for name in files):
+            raise ValueError('Expected a non-bootable driver/tools data ISO')
+    elif ('efi/boot/bootx64.efi' not in files or 'efi/boot/bootaa64.efi' in files
+          or not files.intersection({'sources/install.wim', 'sources/install.esd'})):
+        raise ValueError('Expected a Windows x64 EFI installer, not ARM or other media')
+
+
+def check_base(source):
+    if source.stat().st_mode & 0o222:
+        raise ValueError('The prepared base must be read-only, not a live VM disk')
+    info = json.loads(output('qemu-img', 'info', '-f', 'qcow2', '--output=json', str(source)))
+    data = info['format-specific']['data']
+    if (info['virtual-size'] < 64 << 30 or info.get('backing-filename') or data.get('data-file')
+            or info.get('encrypted') or data.get('corrupt') or info.get('dirty-flag')):
+        raise ValueError('Need a clean standalone qcow2 base of at least 64 GiB')
+    systems = ET.fromstring(output('virt-inspector', '--format=qcow2', '-a', str(source),
+                                   '--no-applications', '--no-icon')).findall('operatingsystem')
+    if (len(systems) != 1 or systems[0].findtext('name') != 'windows'
+            or systems[0].findtext('arch') != 'x86_64'):
+        raise ValueError('Expected one prepared x64 Windows system; no migration')
+
+
+def definition(name, workspace, emulator, disk, iso=None, digest=None, *, displays=1, empty=False):
+    root = ET.fromstring('''<domain type="kvm" xmlns:qemu="http://libvirt.org/schemas/domain/qemu/1.0">
+      <name/><uuid/><metadata/>
+      <memory unit="MiB">8192</memory><vcpu>4</vcpu>
+      <os firmware="efi">
+        <type arch="x86_64" machine="q35">hvm</type>
+        <firmware>
+          <feature enabled="yes" name="secure-boot"/>
+          <feature enabled="yes" name="enrolled-keys"/>
+        </firmware>
+        <boot dev="hd"/>
+      </os>
+      <features><acpi/><apic/><smm state="on"/></features>
+      <cpu mode="host-passthrough"><topology sockets="1" cores="4" threads="1"/></cpu>
+      <clock offset="localtime"/>
+      <pm><suspend-to-mem enabled="no"/><suspend-to-disk enabled="no"/></pm>
+      <devices>
+        <emulator/>
+        <disk type="file" device="disk">
+          <driver name="qemu" type="qcow2" discard="unmap"/>
+          <source/><target dev="sda" bus="sata"/>
+        </disk>
+        <interface type="user"><mac address="52:54:00:b8:ea:18"/><model type="e1000e"/></interface>
+        <controller type="usb" index="0" model="qemu-xhci"><alias name="ua-sfusb"/></controller>
+        <input type="tablet" bus="usb"><address type="usb" bus="0" port="1"/></input>
+        <input type="keyboard" bus="usb"><alias name="ua-screenferry-kbd"/><address type="usb" bus="0" port="3"/></input>
+        <tpm model="tpm-crb"><backend type="emulator" version="2.0"/></tpm>
+        <graphics type="dbus" p2p="yes"/>
+        <video><model type="virtio" heads="1" primary="yes"/><alias name="ua-screenferry"/></video>
+        <sound model="ich9"><codec type="duplex"/><audio id="1"/></sound>
+        <audio id="1" type="none"/>
+        <memballoon model="none"/>
+      </devices>
+      <qemu:commandline/>
+    </domain>''')
+    for value in NO_I8042:
+        ET.SubElement(root.find(Q + 'commandline'), Q + 'arg', value=value)
+    root.find('name').text = name
+    # Explicit fresh UUID: libvirt rejects even a racing same-name definition
+    # with a different UUID instead of treating this as an update.
+    root.find('uuid').text = str(uuid.uuid4())
+    meta = ET.SubElement(root.find('metadata'), SF + 'workspace', id=workspace)
+    root.find('devices/emulator').text = str(emulator)
+    root.find('devices/disk/source').set('file', str(disk))
+    # Windows viogpudo reports MAX_VIEWS = MAX_CHILDREN = 1 and always
+    # programs SetScanout(0). A second head on the same GPU would stay blank.
+    if displays == 2:
+        video = ET.SubElement(root.find('devices'), 'video')
+        ET.SubElement(video, 'model', type='virtio', heads='1')
+        ET.SubElement(video, 'alias', name='ua-screenferry-aux')
+    if iso:
+        meta.set('iso', str(iso))
+        meta.set('sha256', digest)
+    elif empty:
+        meta.set('source', 'empty')
+    return root
+
+
+def define(conn, flags, args):
+    if any(domain.name() == args.domain for domain in conn.listAllDomains()):
+        raise ValueError('Domain already exists; refusing to redefine it')
+    directory = trusted_path(args.pool, pool=True) / args.domain
+    if os.path.lexists(directory):
+        raise ValueError(f'Refusing to reuse storage: {directory}')
+    if args.emulator:
+        trusted_path(args.emulator)
+    caps = ET.fromstring(conn.getDomainCapabilities(args.emulator, 'x86_64', 'q35', 'kvm', 0))
+    emulator = trusted_path(caps.findtext('path'))
+    if 'dbus' not in output(str(emulator), '-display', 'help').split():
+        raise ValueError('This x86 QEMU lacks the D-Bus display backend')
+    disk = directory / 'windows.qcow2'
+    create = ['qemu-img', 'create', '-q', '-f', 'qcow2']
+    if args.sha256 is not None and not args.iso_x64:
+        raise ValueError('--sha256 is for --iso-x64 only')
+    if args.base_x64 is not None:
+        source = trusted_path(args.base_x64)
+        check_base(source)
+        create += ['-F', 'qcow2', '-b', str(source), str(disk)]
+    else:
+        if not args.empty:
+            check_iso(trusted_path(args.iso_x64), args.sha256)
+        create += [str(disk), '96G']
+    root = definition(args.domain, args.workspace, emulator, disk, args.iso_x64, args.sha256,
+                      displays=args.displays, empty=args.empty)
+    directory.mkdir(mode=0o700)  # exclusive, no parents or reused files
+    try:
+        subprocess.run(create, check=True, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        disk.unlink(missing_ok=True)
+        directory.rmdir()
+        raise
+    # Never remove a disk after contacting libvirt: the definition may have
+    # succeeded even if the response was lost.
+    domain = conn.defineXMLFlags(ET.tostring(root, encoding='unicode'), flags)
+    print(f'Defined {args.domain} {domain.UUIDString()} (not started); storage: {disk}')
+
+
+AUDIO_ROLES = {'speaker': ('speaker',), 'mic': ('mic',), 'duplex': ('speaker', 'mic')}
+
+
+def audio_runtime(remote):
+    runtime = trusted_path(os.getenv('PIPEWIRE_RUNTIME_DIR') or os.getenv('XDG_RUNTIME_DIR')
+                           or f'/run/user/{os.getuid()}', pool=True)
+    try:
+        info = (runtime / remote).lstat()
+    except FileNotFoundError as exc:
+        raise ValueError('Start the private workspace PipeWire graph before checking or binding audio') from exc
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError('Expected the private workspace PipeWire socket')
+    return runtime
+
+
+def audio_endpoints(remote):
+    runtime = audio_runtime(remote)
+    nodes = json.loads(output('pw-dump', '--remote', str(runtime / remote)))
+    check_endpoints(remote, nodes)
+    return runtime, nodes
+
+
+def check_endpoints(remote, nodes, *, releasing=False):
+    props = [item['info']['props'] for item in nodes if item['type'] == 'PipeWire:Interface:Node']
+    endpoints = [(p['media.class'], p.get('node.name'), p.get('node.virtual'))
+                 for p in props if p.get('media.class', '').startswith('Audio/')]
+    expected = [('Audio/Source', remote + '.mic', True), ('Audio/Sink', remote + '.speaker', True)]
+    # Loss can remove one endpoint before the other is explicitly cut.
+    # Never require a new source or sink just to disconnect a survivor.
+    if ((not releasing and len(endpoints) != 2) or any(e not in expected for e in endpoints)
+            or any(endpoints.count(e) > 1 for e in expected)):
+        raise ValueError('Need only the two live Screenferry virtual endpoints on a private graph')
+
+
+def remote_name(workspace):
+    return 'fleet.' + hashlib.sha256(workspace.encode('ascii')).hexdigest()[:32]
+
+
+def audio_links(graph, name, remote, ports, *, releasing):
+    check_endpoints(remote, graph, releasing=releasing)
+    nodes = {item['id']: item['info']['props'] for item in graph if item['type'] == 'PipeWire:Interface:Node'}
+    streams = [p for p in nodes.values() if p.get('node.name') == name]
+    for kind, target in [('Stream/Input/Audio', remote + '.mic'), ('Stream/Output/Audio', remote + '.speaker')]:
+        matched = [p for p in streams if p.get('media.class') == kind]
+        if (len(matched) != 1 or matched[0].get('node.autoconnect') is not False
+                or matched[0].get('node.dont-fallback') is not True
+                or matched[0].get('node.dont-reconnect') is not True
+                or matched[0].get('target.object') not in (None, target)):
+            raise ValueError(f'Need one isolated {kind} stream from {name}')
+    # Match exact ports in this snapshot only. Never pass a recyclable
+    # numeric ID to pw-link, or accept an unrelated existing route.
+    wanted = {endpoint for pair in ports.values() for endpoint in pair}
+    ids = {}
+    for item in graph:
+        if item['type'] != 'PipeWire:Interface:Port':
+            continue
+        props = item['info']['props']
+        node = nodes.get(props.get('node.id'), {})
+        endpoint = f"{node.get('node.name')}:{props.get('port.name')}"
+        if endpoint in wanted:
+            if endpoint in ids:
+                raise ValueError('Ambiguous guest audio port')
+            ids[endpoint] = item['id']
+    if not releasing and ids.keys() != wanted:
+        raise ValueError('Guest audio ports are not ready')
+    routes = {(ids[out], ids[into]): role for role, (out, into) in ports.items() if out in ids and into in ids}
+    linked = set()
+    for item in graph:
+        if item['type'] != 'PipeWire:Interface:Link':
+            continue
+        info = item['info']
+        role = routes.get((info.get('output-port-id'), info.get('input-port-id')))
+        if not role or role in linked:
+            raise ValueError('Refusing a shared or ambiguous private graph')
+        linked.add(role)
+    return linked
+
+
+def bind_audio(conn, args):
+    guest = conn.lookupByUUIDString(args.uuid)
+    if not guest.isActive() or guest.name() != args.domain:
+        raise ValueError('Need the matching running domain')
+    root = ET.fromstring(guest.XMLDesc(0))
+    meta = root.find('metadata/' + SF + 'workspace')
+    if meta is None or meta.get('id') != args.workspace or root.find("devices/audio[@type='pipewire']") is None:
+        raise ValueError('Need a matching fleet guest started with --audio')
+    remote = remote_name(args.workspace)
+    name = remote + '.windows.' + guest.UUIDString()
+    allowed = AUDIO_ROLES.get(meta.get('audio'), ())
+    requested = AUDIO_ROLES[args.role]
+    if not set(requested).issubset(allowed):
+        raise ValueError('Requested direction was not selected at guest start')
+    ports = {'speaker': (name + ':output_MONO', remote + '.speaker:playback_MONO'),
+             'mic': (remote + '.mic:capture_MONO', name + ':input_MONO')}
+    # Preserve graph identity across discovery, mutation and readback, even
+    # if another daemon replaces the workspace socket under the same name.
+    releasing = args.command == 'unbind-audio'
+    fd = os.open(audio_runtime(remote) / remote, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        path = f'/proc/self/fd/{fd}'
+
+        def current():
+            graph = subprocess.check_output(['pw-dump', '-r', path], pass_fds=(fd,), timeout=5)
+            return audio_links(json.loads(graph), name, remote, ports, releasing=releasing)
+
+        def change(role, option):
+            subprocess.run(['pw-link', '-r', path, option, *ports[role]], pass_fds=(fd,), check=True, timeout=5)
+
+        before = current()
+        if not before.issubset(allowed):
+            raise ValueError('Unexpected active direction for this guest boot')
+        if releasing:
+            # Cut capture first. Never restore capture after a release.
+            for role in reversed(requested):
+                if role in before:
+                    change(role, '-d')
+            if current() != before.difference(requested):
+                raise ValueError('Guest audio release could not be confirmed')
+        else:
+            # PipeWire 1.0 has no --wait. In both versions confirm the exact
+            # resulting links on the pinned graph, not just pw-link's exit.
+            option = '-w' if '--wait' in output('pw-link', '--help').split() else '-L'
+            added = []
+            try:
+                for role in requested:
+                    if role not in before:
+                        change(role, option)
+                        added.append(role)
+                if current() != before.union(requested):
+                    raise ValueError('Guest audio links could not be confirmed')
+            except (OSError, ValueError, subprocess.SubprocessError):
+                for role in reversed(added):
+                    change(role, '-d')
+                raise
+    finally:
+        os.close(fd)
+    print(f'{args.command}: confirmed {args.role} wiring; check guest playback and capture separately')
+
+
+def camera_modes(text, label):
+    # The recipe's raw USB transport supports discrete NV12 up to 15 fps.
+    # Do not assume the optional JPEG encoder is present.
+    for key, value in [('Driver name', r'v4l2 ?loopback'), ('Card type', re.escape(label)),
+                       ('Pixel Format', "'NV12'.*"), ('Width/Height', '640/(360|480)')]:
+        if not re.search(rf'^\s*{key}\s*:\s*{value}\s*$', text, re.M):
+            raise ValueError('Expected the selected workspace BlurCam NV12 loopback at 640x360 or 640x480')
+    size = re.search(r'Width/Height\s*:\s*640/(360|480)', text)[1]
+    section = re.split(r"\[\d+\]: 'NV12'", text)
+    if len(section) == 2:
+        fmt = re.split(r"\[\d+\]: '", section[1])[0]
+        mode = fmt.partition('Size: Discrete 640x' + size)[2].split('Size:')[0]
+        if any(0 < float(fps) <= 15 for fps in re.findall(r'Interval: Discrete .*?\(([0-9.]+) fps\)', mode)):
+            return
+    raise ValueError('Need a discrete NV12 mode at 15 fps or less for recipe USB video')
+
+
+def attach_cd(devices, target, path, digest, *, tools=False):
+    check_iso(trusted_path(path), digest, tools=tools)
+    cd = ET.SubElement(devices, 'disk', type='file', device='cdrom')
+    ET.SubElement(cd, 'driver', name='qemu', type='raw')
+    ET.SubElement(cd, 'source', file=path)
+    ET.SubElement(cd, 'target', dev=target, bus='sata')
+    ET.SubElement(cd, 'readonly')
+
+
+def occ_nic(devices, cmd, emulator):
+    version = re.search(r'QEMU emulator version (\d+)\.(\d+)', output(emulator, '--version'))
+    if not version or int(version[1]) < 8:
+        raise ValueError('OCC requires QEMU 8.0 or newer for stream reconnect')
+    # Ubuntu 24.04 ships QEMU 8.2. QEMU 9.2 added millisecond intervals.
+    retry = {'reconnect-ms': 1000} if tuple(map(int, version.groups())) >= (9, 2) else {'reconnect': 1}
+    runtime = trusted_path(f'/run/user/{os.getuid()}', pool=True)
+    socket = runtime / 'occ-passt.sock'
+    try:
+        info = socket.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None and (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid()):
+        raise ValueError('Expected an OCC passt socket owned by the session user')
+    # QEMU stream reconnects automatically once occ-passt creates the socket
+    # (or restarts after a VPN drop), so the VM does not need a reboot.
+
+    # All saved devices already have PCI addresses. Let libvirt allocate an
+    # additional root port, including its slot and chassis, on this boot only.
+    index = 1 + max((int(c.get('index')) for c in devices.findall("controller[@type='pci']")), default=0)
+    port = ET.SubElement(devices, 'controller', type='pci', index=str(index), model='pcie-root-port')
+    ET.SubElement(port, 'alias', name='ua-occ-port')
+    netdev = {'type': 'stream', 'id': 'vpnnet0', 'server': False, **retry,
+              'addr': {'type': 'unix', 'path': str(socket)}}
+    nic = {'driver': 'virtio-net-pci', 'netdev': 'vpnnet0', 'mac': '52:54:00:b8:ea:19',
+           'bus': 'ua-occ-port', 'addr': '0x0'}
+    for value in ('-netdev', json.dumps(netdev), '-device', json.dumps(nic)):
+        ET.SubElement(cmd, Q + 'arg', value=value)
+
+
+def saved_commandline(root):
+    """None for older definitions; otherwise exactly PS/2 off with its USB keyboard."""
+    found = root.findall(Q + 'commandline')
+    if not found:
+        return None
+    keyboard = root.find("devices/input[@type='keyboard'][@bus='usb']/alias[@name='ua-screenferry-kbd']/.."
+                         "/address[@type='usb'][@bus='0'][@port='3']")
+    if (len(found) != 1 or found[0].attrib or keyboard is None
+            or [(arg.tag, arg.attrib) for arg in found[0]] != [(Q + 'arg', {'value': v}) for v in NO_I8042]):
+        raise ValueError('Saved QEMU arguments must be only PS/2 off, with the fleet USB keyboard')
+    return found[0]
+
+
+def boot_devices(root, args):
+    meta = root.find('metadata/' + SF + 'workspace')
+    devices = root.find('devices')
+    graphics = devices.findall('graphics')
+    if (meta is None or meta.get('id') != args.workspace or root.get('type') != 'kvm'
+            or root.find('os/type').get('arch') != 'x86_64' or len(graphics) != 1
+            or graphics[0].get('type') != 'dbus' or graphics[0].get('p2p') != 'yes'
+            or len(devices.findall('audio')) != 1 or devices.find('audio').get('type') != 'none'
+            or devices.find('hostdev') is not None
+            or devices.find("disk[@device='cdrom']") is not None
+            or len(devices.findall('interface')) != 1 or devices.find("interface[@type='user']") is None):
+        raise ValueError('Not an isolated fleet Windows definition for this workspace')
+    cmd = saved_commandline(root)
+    if args.iso_x64 is not None or args.sha256 is not None:
+        if not args.install or meta.get('source') != 'empty' or meta.get('iso') or not args.iso_x64:
+            raise ValueError('Only --install on an --empty domain accepts --iso-x64 and --sha256')
+        attach_cd(devices, 'sdb', args.iso_x64, args.sha256)
+    elif args.install:
+        if not meta.get('iso'):
+            raise ValueError('No installer pinned; --empty domains need --iso-x64 and --sha256')
+        attach_cd(devices, 'sdb', meta.get('iso'), meta.get('sha256'))
+    if args.install:
+        ET.SubElement(root.find('os'), 'boot', dev='cdrom')
+    if args.tools_iso is not None:
+        attach_cd(devices, 'sdc', args.tools_iso, args.tools_sha256, tools=True)
+    elif args.tools_sha256 is not None:
+        raise ValueError('--tools-sha256 requires --tools-iso')
+    if not args.audio and not args.blurcam and not args.occ:
+        return
+    if cmd is None:
+        cmd = ET.SubElement(root, Q + 'commandline')
+    emulator = str(trusted_path(devices.findtext('emulator')))
+    remote = remote_name(args.workspace)
+    if args.audio:
+        profile = Path(__file__).resolve(strict=True).with_name('fleet-windows-pipewire.conf')
+        profile = trusted_path(str(profile))
+        runtime, _ = audio_endpoints(remote)
+        meta.set('audio', args.audio)
+        audio = devices.find('audio')
+        audio.attrib.update(type='pipewire', runtimeDir=str(runtime))
+        for direction, role, channels in [('input', '.mic', '1'), ('output', '.speaker', '2')]:
+            side = ET.SubElement(audio, direction, name=remote + role, fixedSettings='yes', mixingEngine='yes')
+            ET.SubElement(side, 'settings', frequency='48000', channels=channels, format='s16')
+        # Convert stereo in the playback adapter, before a mono S16 sum
+        # can clip. The graph still exposes a single output_MONO port.
+        ET.SubElement(cmd, Q + 'env', name='PIPEWIRE_CONFIG_NAME', value=str(profile))
+        ET.SubElement(cmd, Q + 'env', name='PIPEWIRE_REMOTE', value=remote)
+        name = remote + '.windows.' + root.findtext('uuid')
+        # Keep an active codec clocked by the private dummy driver while a
+        # port is unlinked. Capture gets silence, playback drains, and the
+        # guest need not reopen a failed sound device when the user rejoins.
+        props = (f'{{ node.name = "{name}" node.autoconnect = false node.dont-fallback = true '
+                 'node.dont-reconnect = true node.dont-move = true node.always-process = true '
+                 'adapter.auto-port-config = { mode = dsp monitor = false position = preserve } }')
+        ET.SubElement(cmd, Q + 'env', name='PIPEWIRE_PROPS', value=props)
+    if args.blurcam:
+        if ('"usb-video"' not in output(emulator, '-device', 'help')
+                or not re.search(r'\bv4l2\b', output(emulator, '-machine', 'none', '-videodev', 'help'))):
+            raise ValueError('Selected emulator lacks recipe usb-video/v4l2 support')
+        camera_modes(output('v4l2-ctl', '-d', args.blurcam, '--info', '--get-fmt-video', '--list-formats-ext'),
+                     'BlurCam.' + remote.split('.')[1][:16])
+        for value in ('-videodev', 'v4l2,id=cam,device=' + args.blurcam, '-device',
+                      json.dumps({'driver': 'usb-video', 'id': 'windows-camera',
+                                  'bus': 'ua-sfusb.0', 'videodev': 'cam', 'port': '2'})):
+            ET.SubElement(cmd, Q + 'arg', value=value)
+    if args.occ:
+        if devices.find("interface/mac[@address='52:54:00:b8:ea:18']") is None:
+            raise ValueError('Expected the stable fleet internet NIC before attaching OCC')
+        occ_nic(devices, cmd, emulator)
+
+
+def start(conn, libvirt, args):
+    guest = conn.lookupByUUIDString(args.uuid)
+    if guest.name() != args.domain or guest.hasManagedSaveImage(0) or guest.autostart():
+        raise ValueError('Require the matching domain with no saved state or autostart')
+    if not args.check_only and guest.isActive():
+        raise ValueError('Require a powered-off domain; use --check-only to check a running guest')
+    root = ET.fromstring(guest.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
+    if args.check_only:
+        if args.blurcam:
+            raise ValueError('Cannot verify a camera without opening it; omit --blurcam and --rdev for this check')
+        boot_devices(root, args)
+        print(f'Checked {args.domain} saved definition and requested boot prerequisites; no guest changes or reservations')
+        return
+    pin = None
+    try:
+        if args.blurcam:
+            if not re.fullmatch(r'/dev/video[0-9]+', args.blurcam):
+                raise ValueError('Expected the configured /dev/videoN loopback')
+            # Keep the loopback pinned through QEMU initialization. Never save a
+            # device number in persistent XML: the next boot can renumber it.
+            device = Path(args.blurcam).name
+            sysfs = Path('/sys/class/video4linux') / device
+            if sysfs.resolve(strict=True) != Path('/sys/devices/virtual/video4linux') / device:
+                raise ValueError('Refusing a physical camera')
+            pin = os.open(args.blurcam, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            info = os.fstat(pin)
+            if not stat.S_ISCHR(info.st_mode) or os.major(info.st_rdev) != 81 or info.st_rdev != args.rdev:
+                raise ValueError('Camera pin mismatch')
+        boot_devices(root, args)
+        conn.createXML(ET.tostring(root, encoding='unicode'), libvirt.VIR_DOMAIN_START_VALIDATE)
+    finally:
+        if pin is not None:
+            os.close(pin)
+    print(f'Started {args.domain}; verify Windows and selected routes separately')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--owner', required=True, help='expected delegated Linux session account')
+    parser.add_argument('--workspace', required=True, help='exact Screenferry workspace ID')
+    parser.add_argument('domain')
+    commands = parser.add_subparsers(dest='command', required=True)
+    new = commands.add_parser('define', allow_abbrev=False, help='create storage and define, never start')
+    new.add_argument('--pool', required=True, help='existing private directory for a new DOMAIN subdirectory')
+    new.add_argument('--emulator', help='absolute x86_64 QEMU path, e.g. the recipe-patched build')
+    media = new.add_mutually_exclusive_group(required=True)
+    media.add_argument('--iso-x64', help='Windows 11 x64 ISO (96 GiB sparse installation disk)')
+    media.add_argument('--base-x64', help='immutable standalone x64 qcow2 (create an overlay only)')
+    media.add_argument('--empty', action='store_true', help='create a blank 96 GiB disk without media')
+    new.add_argument('--displays', type=int, choices=(1, 2), default=1,
+                     help='independent single-head Windows VirtIO display adapters')
+    new.add_argument('--sha256', help='required for --iso-x64')
+    boot = commands.add_parser('start', allow_abbrev=False, help='explicit one-boot options; no device discovery')
+    bind = commands.add_parser('bind-audio', allow_abbrev=False, help='connect selected private audio ports')
+    unbind = commands.add_parser('unbind-audio', allow_abbrev=False, help='disconnect selected private audio ports')
+    for command in (boot, bind, unbind):
+        command.add_argument('--uuid', required=True, help='UUID returned by define')
+    for command in (bind, unbind):
+        command.add_argument('--role', choices=AUDIO_ROLES, required=True)
+    boot.add_argument('--check-only', action='store_true',
+                      help='check the saved configuration and prerequisites without starting or changing the guest')
+    boot.add_argument('--install', action='store_true', help='attach pinned read-only ISO for this boot')
+    boot.add_argument('--iso-x64', help='installer for a domain defined with --empty; requires --install and --sha256')
+    boot.add_argument('--sha256', help='trusted SHA-256 for this boot’s --iso-x64')
+    boot.add_argument('--tools-iso', help='separate read-only data ISO for this boot; requires --tools-sha256')
+    boot.add_argument('--tools-sha256', help='trusted SHA-256 for --tools-iso')
+    boot.add_argument('--occ', action='store_true', help='require the live, host-local OCC passt bridge for this boot')
+    boot.add_argument('--audio', nargs='?', const='duplex', choices=AUDIO_ROLES,
+                      help='allowed private audio directions for this boot; no links until bind-audio')
+    boot.add_argument('--blurcam', help='dedicated /dev/videoN labelled BlurCam.<sha256(workspace)[:16]>, active NV12 640x360 or 640x480 at <=15fps')
+    boot.add_argument('--rdev', type=int, help='decimal st_rdev from the same Screenferry camera pin')
+    args = parser.parse_args()
+    if (not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,126}', args.domain)
+            or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', args.workspace)):
+        parser.error('Expected a safe domain name and non-empty workspace')
+    if args.command == 'start' and bool(args.blurcam) != (args.rdev is not None):
+        parser.error('Supply --blurcam and --rdev together')
+    if (os.getuid() == 0 or os.getuid() != os.geteuid() or pwd.getpwuid(os.getuid()).pw_name != args.owner
+            or sys.platform != 'linux' or os.uname().machine != 'x86_64'
+            or (args.command in ('start', 'define') and not os.access('/dev/kvm', os.R_OK | os.W_OK))):
+        parser.error('Run on the x86_64 Linux KVM host as the delegated non-root session owner')
+    os.umask(0o077)
+    try:
+        import libvirt
+    except ImportError:
+        parser.error('Install the system Python libvirt bindings on the hypervisor')
+    try:
+        connect = libvirt.openReadOnly if args.command == 'start' and args.check_only else libvirt.open
+        with connect(URI) as conn:
+            if args.command == 'define':
+                define(conn, libvirt.VIR_DOMAIN_DEFINE_VALIDATE, args)
+            elif args.command in ('bind-audio', 'unbind-audio'):
+                bind_audio(conn, args)
+            else:
+                start(conn, libvirt, args)
+    except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError, libvirt.libvirtError) as exc:
+        parser.exit(1, f'fleet-windows: {exc}\n')
+
+
+if __name__ == '__main__':
+    main()
