@@ -13,6 +13,37 @@ import cv2
 import numpy as np
 
 
+_GAMMA_LIFT = np.array([min(255, round(((i / 255.0) ** (1.0 / 1.4)) * 255.0)) for i in range(256)], dtype=np.uint8)
+_MASK_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+
+
+def _denoise_camera_frame(frame):
+    """Remove raw ISP salt-and-pepper impulse noise while preserving sharp edges."""
+    cleaned = cv2.medianBlur(frame, 3)
+    return cv2.bilateralFilter(cleaned, 5, 25, 25)
+
+
+def _stabilize_segmentation(cls):
+    """Use anti-aliased INTER_AREA resize, low-light gamma lift, and hole closing for masks."""
+    def get_mask(self, frame, threshold=0.5):
+        resized = cv2.resize(frame, (self.input_width, self.input_height), interpolation=cv2.INTER_AREA)
+        if float(resized.mean()) < 105.0:
+            resized = cv2.LUT(resized, _GAMMA_LIFT)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        batched = np.expand_dims(np.transpose(rgb, (2, 0, 1)), axis=0)
+        mask = self.session.run([self.output_name], {self.input_name: batched})[0][0]
+        if len(mask.shape) == 3:
+            mask = mask[0]
+        # Fill small dark shadow dropouts (e.g. mouth/chin/neck in backlit rooms) before upscaling.
+        binary = (mask > threshold).astype(np.uint8) * 255
+        closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, _MASK_CLOSE_KERNEL)
+        h, w = frame.shape[:2]
+        smooth = cv2.resize(closed.astype(np.float32) / 255.0, (w, h), interpolation=cv2.INTER_LINEAR)
+        return cv2.GaussianBlur(smooth, (11, 11), 0)
+
+    cls.get_mask = get_mask
+
+
 def _pack_nv12(frame, conversion):
     planar = cv2.cvtColor(frame, conversion).reshape(-1)
     pixels = frame.shape[0] * frame.shape[1]
@@ -149,6 +180,7 @@ class SwitchingCapture:
             left = (scaled_width - width) // 2
             top = (scaled_height - height) // 2
             frame = resized[top:top + height, left:left + width].copy()
+        frame = _denoise_camera_frame(frame)
         return True, frame
 
 
@@ -243,7 +275,9 @@ if __name__ == "__main__":
     import pyvirtualcam
     from inotify_simple import INotify, flags
     from linuxcam.daemon import BlurDaemon
+    from linuxcam.segmentation import SelfieSegmentation
 
+    _stabilize_segmentation(SelfieSegmentation)
     original_capture = cv2.VideoCapture
     OriginalCamera = pyvirtualcam.Camera
     cv2.VideoCapture = SwitchingCapture
