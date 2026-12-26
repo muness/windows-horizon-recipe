@@ -2,16 +2,60 @@
 """Run BlurCam with an NV12 output compatible with the VM's USB camera."""
 import os
 from pathlib import Path
+import resource
+import socket
+import struct
+import subprocess
+import sys
+import time
 
 import cv2
 import numpy as np
-import pyvirtualcam
-import subprocess
-import time
-from inotify_simple import INotify, flags
-from linuxcam.daemon import BlurDaemon
 
-OriginalCamera = pyvirtualcam.Camera
+
+def _pack_nv12(frame, conversion):
+    planar = cv2.cvtColor(frame, conversion).reshape(-1)
+    pixels = frame.shape[0] * frame.shape[1]
+    quarter = pixels // 4
+    output = np.empty(pixels + 2 * quarter, dtype=np.uint8)
+    output[:pixels] = planar[:pixels]
+    output[pixels::2] = planar[pixels:pixels + quarter]
+    output[pixels + 1::2] = planar[pixels + quarter:]
+    return output
+
+
+def _screenferry(width, height):
+    """Filter packed NV12 on a private socket. No camera, daemon or download."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if (not 0 < width <= 1920 or not 0 < height <= 1920 or width % 2 or height % 2
+            or width * height > 1920 * 1080):
+        raise ValueError("Invalid Screenferry NV12 dimensions")
+
+    from linuxcam.segmentation import SelfieSegmentation, apply_background_blur
+
+    # Explicitly use the prefetched model. Physical camera settings (including
+    # the visually unblurred 'blur: 1' preset) never affect this route.
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    model = cache / "blurcam/onnx/model.onnx"
+    if not model.is_file():
+        raise FileNotFoundError("Prefetch the BlurCam model with --download-model")
+    segmenter = SelfieSegmentation(str(model))
+    packed = np.empty((height * 3 // 2, width), dtype=np.uint8)
+    with socket.socket(fileno=0) as channel:
+        channel.sendall(struct.pack("!4sHH", b"BC12", width, height))
+        while True:
+            received = channel.recv_into(packed, packed.nbytes, socket.MSG_WAITALL)
+            if not received:
+                return
+            if received != packed.nbytes:
+                raise EOFError("Truncated Screenferry frame")
+            frame = cv2.cvtColor(packed, cv2.COLOR_YUV2BGR_NV12)
+            mask = segmenter.get_mask(frame, threshold=0.5)
+            if (mask.shape != (height, width) or not 0 <= mask.min() < 1
+                    or not mask.max() <= 1):
+                raise ValueError("Invalid or entirely foreground BlurCam mask")
+            filtered = apply_background_blur(frame, mask, blur_strength=151)
+            channel.sendall(_pack_nv12(filtered, cv2.COLOR_BGR2YUV_I420))
 
 
 class SwitchingCapture:
@@ -95,22 +139,17 @@ class SwitchingCapture:
         height = int(self.properties.get(cv2.CAP_PROP_FRAME_HEIGHT, frame.shape[0]))
         if frame.shape[:2] != (height, width):
             source_height, source_width = frame.shape[:2]
-            scale = min(width / source_width, height / source_height)
-            scaled_width = max(1, round(source_width * scale))
-            scaled_height = max(1, round(source_height * scale))
+            # Center-crop to match target aspect ratio instead of adding black
+            # pillarboxes/letterboxes that background blur would bleed into the frame.
+            scale = max(width / source_width, height / source_height)
+            scaled_width = max(width, round(source_width * scale))
+            scaled_height = max(height, round(source_height * scale))
             resized = cv2.resize(frame, (scaled_width, scaled_height),
                                  interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-            frame = np.zeros((height, width, 3), dtype=resized.dtype)
-            left = (width - scaled_width) // 2
-            top = (height - scaled_height) // 2
-            frame[top:top + scaled_height, left:left + scaled_width] = resized
+            left = (scaled_width - width) // 2
+            top = (scaled_height - height) // 2
+            frame = resized[top:top + height, left:left + width].copy()
         return True, frame
-
-
-original_capture = cv2.VideoCapture
-
-# This process runs only the BlurCam worker.
-cv2.VideoCapture = SwitchingCapture
 
 
 class NV12Camera:
@@ -137,18 +176,7 @@ class NV12Camera:
         return self.camera.__exit__(*args)
 
     def send(self, rgb):
-        width, height = self.width, self.height
-        planar = cv2.cvtColor(rgb, cv2.COLOR_RGB2YUV_I420).reshape(-1)
-        pixels = width * height
-        quarter = pixels // 4
-        output = np.empty(pixels + 2 * quarter, dtype=np.uint8)
-        output[:pixels] = planar[:pixels]
-        output[pixels::2] = planar[pixels:pixels + quarter]
-        output[pixels + 1::2] = planar[pixels + quarter:pixels + 2 * quarter]
-        self.camera.send(output)
-
-
-pyvirtualcam.Camera = NV12Camera
+        self.camera.send(_pack_nv12(rgb, cv2.COLOR_RGB2YUV_I420))
 
 
 def camera_consumers(device):
@@ -206,6 +234,20 @@ def watch_existing_consumers(self):
                 native_consumer, qemu_readers = camera_consumers(self.device)
 
 
-BlurDaemon._inotify_watcher = watch_existing_consumers
-from linuxcam.cli import main
-raise SystemExit(main())
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--screenferry-nv12"]:
+        width, height = map(int, sys.argv[2:])
+        raise SystemExit(_screenferry(width, height))
+
+    # Only the standalone physical-camera daemon may select or open devices.
+    import pyvirtualcam
+    from inotify_simple import INotify, flags
+    from linuxcam.daemon import BlurDaemon
+
+    original_capture = cv2.VideoCapture
+    OriginalCamera = pyvirtualcam.Camera
+    cv2.VideoCapture = SwitchingCapture
+    pyvirtualcam.Camera = NV12Camera
+    BlurDaemon._inotify_watcher = watch_existing_consumers
+    from linuxcam.cli import main
+    raise SystemExit(main())
