@@ -608,7 +608,7 @@ index 0000000000..efc89100e7
 +        /* guidFormat */
 +        'N',  'V',  '1',  '2', 0x00, 0x00, 0x10, 0x00,
 +        0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-+        0x10,                       /*  u8  bBitsPerPixel */
++        0x0c,                       /*  u8  bBitsPerPixel */
 +        0x01,                       /*  u8  bDefaultFrameIndex */
 +        0x00,                       /*  u8  bAspectRatioX */
 +        0x00,                       /*  u8  bAspectRatioY */
