@@ -570,7 +570,7 @@ index 0000000000..efc89100e7
 +    for (i = 0; i < bFrameIntervalType; i++) {
 +        frmival = frmsz->framerates[i];
 +        ival = (uint32_t *)((void*)data + VS_FRAME_MIN_LEN + 4 * i);
-+        *ival = cpu_to_le32(10000000 * frmival.numerator / frmival.denominator);
++        *ival = cpu_to_le32(10000000ULL * frmival.numerator / frmival.denominator);
 +    }
 +}
 +
