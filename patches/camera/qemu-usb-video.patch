@@ -3012,7 +3012,7 @@ new file mode 100644
 index 0000000000..e0bc9612d9
 --- /dev/null
 +++ b/video/v4l2.c
-@@ -0,0 +1,927 @@
+@@ -0,0 +1,929 @@
 +#include "qemu/osdep.h"
 +#include "qapi/error.h"
 +#include "qapi/qmp/qerror.h"
@@ -3627,6 +3627,8 @@ index 0000000000..e0bc9612d9
 +
 +    if (encoder &&
 +        (tj3Set(encoder, TJPARAM_QUALITY, CAMERA_JPEG_QUALITY) < 0 ||
++         /* Limit damage from lost isochronous USB packets to MCU rows. */
++         tj3Set(encoder, TJPARAM_RESTARTROWS, 1) < 0 ||
 +         tj3Set(encoder, TJPARAM_SUBSAMP, TJSAMP_420) < 0)) {
 +        tj3Destroy(encoder);
 +        return NULL;
