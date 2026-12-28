@@ -83,7 +83,7 @@ new file mode 100644
 index 0000000000..efc89100e7
 --- /dev/null
 +++ b/hw/usb/dev-video.c
-@@ -0,0 +1,1295 @@
+@@ -0,0 +1,1353 @@
 +/*
 + * UVC Device emulation, base on UVC specification 1.5
 + *
@@ -108,6 +108,7 @@ index 0000000000..efc89100e7
 +#include "qapi/error.h"
 +#include "qapi/qmp/qerror.h"
 +#include "video/video.h"
++#include "qemu/timer.h"
 +
 +#include "desc.h"
 +#include "trace.h"
@@ -148,6 +149,7 @@ index 0000000000..efc89100e7
 +
 +    /* UVC control */
 +    int altset;
++    QEMUTimer *bulk_idle;
 +    bool fid;
 +    uint8_t error;
 +    uint8_t streaming_error;
@@ -173,6 +175,10 @@ index 0000000000..efc89100e7
 +/* Endpoint IDs */
 +#define EP_CONTROL   0x1
 +#define EP_STREAMING 0x2
++/* One high-speed transaction per UVC payload. A host may split a larger
++ * payload across several reads, interpreting extra headers as JPEG bytes. */
++#define BULK_PAYLOAD_SIZE 512
++
 +
 +/* Terminal and Unit IDs */
 +#define INPUT_TERMINAL  0x1
@@ -386,6 +392,13 @@ index 0000000000..efc89100e7
 +        .wMaxPacketSize   = 1024,
 +        .bInterval        = 0x1,
 +    },
++};
++
++static const USBDescEndpoint bulk_ep[] = {
++    { .bEndpointAddress = USB_DIR_IN | EP_STREAMING,
++      .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = 64 },
++    { .bEndpointAddress = USB_DIR_IN | EP_STREAMING,
++      .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = 512 },
 +};
 +
 +#define VS_HEADER_LEN                  0xe
@@ -721,7 +734,7 @@ index 0000000000..efc89100e7
 +    *(bmControls + 2) = (bitmap >> 16) & 0xff;
 +}
 +
-+static const USBDescIface *usb_video_desc_iface_new(USBDevice *dev)
++static const USBDescIface *usb_video_desc_iface_new(USBDevice *dev, bool high)
 +{
 +
 +    USBVideoState *s = USB_VIDEO(dev);
@@ -745,15 +758,17 @@ index 0000000000..efc89100e7
 +    d[VS0].bInterfaceProtocol = PC_PROTOCOL_15;
 +    d[VS0].iInterface         = STR_VIDEO_STREAMING;
 +
-+    d[VS1].bInterfaceNumber   = IF_STREAMING;
-+    d[VS1].bAlternateSetting  = ALTSET_STREAMING;
-+    d[VS1].bNumEndpoints      = 0;
-+    d[VS1].bInterfaceClass    = USB_CLASS_VIDEO;
-+    d[VS1].bInterfaceSubClass = SC_VIDEOSTREAMING;
-+    d[VS1].bInterfaceProtocol = PC_PROTOCOL_15;
-+    d[VS1].iInterface         = STR_VIDEO_STREAMING_ALTERNATE1;
-+    d[VS1].bNumEndpoints      = ARRAY_SIZE(vs_iface_eps);
-+    d[VS1].eps                = (USBDescEndpoint *)vs_iface_eps;
++    if (s->video->bulk) {
++        /* UVC bulk has one setting, with the endpoint on alt 0. */
++        d[VS0].bNumEndpoints = 1;
++        d[VS0].eps = (USBDescEndpoint *)&bulk_ep[high];
++    } else {
++        d[VS1] = d[VS0];
++        d[VS1].bAlternateSetting = ALTSET_STREAMING;
++        d[VS1].iInterface = STR_VIDEO_STREAMING_ALTERNATE1;
++        d[VS1].bNumEndpoints = ARRAY_SIZE(vs_iface_eps);
++        d[VS1].eps = (USBDescEndpoint *)vs_iface_eps;
++    }
 +
 +    usb_video_add_vs_desc(s, &d[VS0]);
 +    usb_video_add_vc_desc(s, &d[VC]);
@@ -783,8 +798,8 @@ index 0000000000..efc89100e7
 +    c->bMaxPower           = 0x32;
 +    c->nif_groups          = ARRAY_SIZE(desc_if_groups);
 +    c->if_groups           = desc_if_groups;
-+    c->nif                 = USB_VIDEO_IFACE_COUNT;
-+    c->ifs                 = usb_video_desc_iface_new(dev);
++    c->nif                 = USB_VIDEO(dev)->video->bulk ? 2 : USB_VIDEO_IFACE_COUNT;
++    c->ifs                 = usb_video_desc_iface_new(dev, bcdUSB >= 0x0200);
 +
 +    return d;
 +}
@@ -814,10 +829,9 @@ index 0000000000..efc89100e7
 +    g_free((void *)d->full->confs);
 +    g_free((void *)d->high->confs->ifs);
 +    g_free((void *)d->high->confs);
-+    g_free((void *)d->super->confs);
 +    g_free((void *)d->full);
 +    g_free((void *)d->high);
-+    g_free((void *)d->super);
++    g_free((void *)d);
 +
 +    dev->usb_desc = NULL;
 +}
@@ -848,6 +862,28 @@ index 0000000000..efc89100e7
 +    trace_usb_video_handle_data_control_in(bus->busnr, dev->addr, len);
 +}
 +
++static void usb_video_set_streaming_altset(USBDevice *dev, int altset);
++
++static void usb_video_bulk_wakeup(void *opaque)
++{
++    USBDevice *dev = opaque;
++
++    usb_wakeup(usb_ep_get(dev, USB_TOKEN_IN, EP_STREAMING), 0);
++}
++
++static void usb_video_bulk_idle(void *opaque)
++{
++    USBDevice *dev = opaque;
++    USBVideoState *s = USB_VIDEO(dev);
++
++    /* A still-pending IN retries and rearms the timer, even while waiting
++     * for the first frame. A cancelled read does not. */
++    usb_video_bulk_wakeup(dev);
++    if (!timer_pending(s->bulk_idle)) {
++        usb_video_set_streaming_altset(dev, ALTSET_OFF);
++    }
++}
++
 +static void usb_video_handle_data_streaming_in(USBDevice *dev, USBPacket *p)
 +{
 +    USBVideoState *s = USB_VIDEO(dev);
@@ -865,28 +901,33 @@ index 0000000000..efc89100e7
 +    };
 +
 +    packet_with_header_length = p->actual_length + header.bHeaderLength;
-+    payload_length            = iov->size - packet_with_header_length;
-+
-+    if (s->altset != ALTSET_STREAMING) {
-+
-+        p->status = USB_RET_NAK;
-+        return;
-+    }
-+
 +    if (packet_with_header_length >= iov->size) {
-+
 +        p->status = USB_RET_STALL;
 +        return;
 +    }
++    payload_length = iov->size - packet_with_header_length;
 +
++    if (s->bulk_idle) {
++        /* Probe and commit alone are not camera demand. */
++        usb_video_set_streaming_altset(dev, ALTSET_STREAMING);
++        if (s->altset != ALTSET_STREAMING) {
++            p->status = USB_RET_STALL;
++            return;
++        }
++        timer_mod(s->bulk_idle, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
++        payload_length = MIN(payload_length, BULK_PAYLOAD_SIZE - header.bHeaderLength);
++    } else if (s->altset != ALTSET_STREAMING) {
++        p->status = USB_RET_NAK;
++        return;
++    }
 +
 +    rc = qemu_videodev_read_frame(s->video, payload_length, &frame_chunk, &err);
 +
 +    if (rc == VIDEODEV_RC_UNDERRUN) {
 +
 +        error_free(err);
-+        /* No frame ready between frames: an empty isochronous slot is normal. */
-+        p->status = USB_RET_SUCCESS;
++        /* Bulk retries on frame arrival; isochronous slots can be empty. */
++        p->status = s->bulk_idle ? USB_RET_NAK : USB_RET_SUCCESS;
 +        return;
 +    }
 +
@@ -964,7 +1005,7 @@ index 0000000000..efc89100e7
 +                                               rate->denominator);
 +    vsc->wDelay                   = cpu_to_le16(32);
 +    vsc->dwMaxVideoFrameSize      = cpu_to_le32(usb_video_get_max_framesize(s->video));
-+    vsc->dwMaxPayloadTransferSize = cpu_to_le32(1024);
++    vsc->dwMaxPayloadTransferSize = cpu_to_le32(s->video->bulk ? BULK_PAYLOAD_SIZE : 1024);
 +    vsc->dwClockFrequency         = cpu_to_le32(15000000);
 +
 +    memcpy(&s->vsc_attrs[ATTRIBUTE_CUR], vsc, sizeof(VideoStreamingControl));
@@ -992,6 +1033,11 @@ index 0000000000..efc89100e7
 +    }
 +
 +    QTAILQ_INIT(&s->control_status);
++    if (s->video->bulk) {
++        s->bulk_idle = timer_new_ms(QEMU_CLOCK_VIRTUAL, usb_video_bulk_idle, dev);
++        s->video->frame_ready = usb_video_bulk_wakeup;
++        s->video->frame_opaque = dev;
++    }
 +
 +    s->dev.opaque      = s;
 +    s->altset          = ALTSET_OFF;
@@ -1004,6 +1050,12 @@ index 0000000000..efc89100e7
 +{
 +    USBBus *bus = usb_bus_from_device(dev);
 +
++    USBVideoState *s = USB_VIDEO(dev);
++    if (s->bulk_idle) {
++        timer_del(s->bulk_idle);
++        usb_video_set_streaming_altset(dev, ALTSET_OFF);
++        s->fid = false;
++    }
 +    trace_usb_video_handle_reset(bus->busnr, dev->addr);
 +}
 +
@@ -1332,7 +1384,7 @@ index 0000000000..efc89100e7
 +    USBBus *bus = usb_bus_from_device(dev);
 +    trace_usb_video_set_interface(bus->busnr, dev->addr, iface, value);
 +
-+    if (iface == IF_STREAMING) {
++    if (iface == IF_STREAMING && !USB_VIDEO(dev)->bulk_idle) {
 +        usb_video_set_streaming_altset(dev, value);
 +    }
 +}
@@ -1341,8 +1393,14 @@ index 0000000000..efc89100e7
 +{
 +    USBBus *bus = usb_bus_from_device(dev);
 +    trace_usb_video_unrealize(bus->busnr, dev->addr);
-+    //USBVideoState *s = USB_VIDEO(dev);
-+
++    USBVideoState *s = USB_VIDEO(dev);
++    if (s->bulk_idle) {
++        s->video->frame_ready = NULL;
++        s->video->frame_opaque = NULL;
++        timer_free(s->bulk_idle);
++        s->bulk_idle = NULL;
++    }
++    usb_video_set_streaming_altset(dev, ALTSET_OFF);
 +    usb_video_desc_free(dev);
 +}
 +
@@ -3012,7 +3070,7 @@ new file mode 100644
 index 0000000000..e0bc9612d9
 --- /dev/null
 +++ b/video/v4l2.c
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,936 @@
 +#include "qemu/osdep.h"
 +#include "qapi/error.h"
 +#include "qapi/qmp/qerror.h"
@@ -3358,6 +3416,10 @@ index 0000000000..e0bc9612d9
 +        vd_error_setg(vd, errp, "no supported camera modes");
 +        return VIDEODEV_RC_ERROR;
 +    }
++
++    /* A JPEG cut short by missed isochronous transfers produces torn rows
++     * in Windows. Use retriable transfers for the MJPEG-only NV12 bridge. */
++    vd->bulk = vd->nmodes == 1 && vd->modes[0].encode_mjpeg;
 +
 +    /* Advertise compressed video first so the guest can select it by default. */
 +    for (int i = 1; i < vd->nmodes; i++) {
@@ -3878,6 +3940,9 @@ index 0000000000..e0bc9612d9
 +    qatomic_inc(&vd->frames.total);
 +    qemu_mutex_unlock(&vd->frames.lock);
 +
++    if (vd->frame_ready) {
++        vd->frame_ready(vd->frame_opaque);
++    }
 +}
 +
 +static int video_v4l2_release_frame(Videodev *vd, Error **errp)
@@ -4404,7 +4469,7 @@ new file mode 100644
 index 0000000000..26deaeb49d
 --- /dev/null
 +++ b/video/video.h
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,308 @@
 +#ifndef QEMU_VIDEO_H
 +#define QEMU_VIDEO_H
 +
@@ -4514,6 +4579,9 @@ index 0000000000..26deaeb49d
 +    char *id;
 +    bool registered;
 +    bool is_streaming;
++    bool bulk;
++    void (*frame_ready)(void *opaque);
++    void *frame_opaque;
 +
 +    int nmodes;
 +    VideoMode *modes;
