@@ -430,6 +430,8 @@ class FleetWindows(unittest.TestCase):
             self.assertIn(f'node.{rule} = true', env['PIPEWIRE_PROPS'])
         argv = [e.get('value') for e in command.findall(fw.Q + 'arg')]
         self.assertEqual(argv[:2], ['-machine', 'i8042=off'])
+        self.assertEqual(env['TJ_RESTART'], '1')
+        self.assertIsNone(self.root.find(f"{fw.Q}commandline/{fw.Q}env[@name='TJ_RESTART']"))
         self.assertIn('v4l2,id=cam,device=/dev/video10', argv)
         self.assertIn('{"driver": "usb-video", "id": "windows-camera", "bus": "ua-sfusb.0", "videodev": "cam", "port": "2"}', argv)
 
