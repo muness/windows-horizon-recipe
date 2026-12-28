@@ -83,7 +83,7 @@ new file mode 100644
 index 0000000000..efc89100e7
 --- /dev/null
 +++ b/hw/usb/dev-video.c
-@@ -0,0 +1,1353 @@
+@@ -0,0 +1,1378 @@
 +/*
 + * UVC Device emulation, base on UVC specification 1.5
 + *
@@ -150,6 +150,8 @@ index 0000000000..efc89100e7
 +    /* UVC control */
 +    int altset;
 +    QEMUTimer *bulk_idle;
++    size_t bulk_used;
++    bool bulk_zlp;
 +    bool fid;
 +    uint8_t error;
 +    uint8_t streaming_error;
@@ -175,10 +177,8 @@ index 0000000000..efc89100e7
 +/* Endpoint IDs */
 +#define EP_CONTROL   0x1
 +#define EP_STREAMING 0x2
-+/* One high-speed transaction per UVC payload. A host may split a larger
-+ * payload across several reads, interpreting extra headers as JPEG bytes. */
-+#define BULK_PAYLOAD_SIZE 512
-+
++/* Amortize guest completions. One UVC payload can span several host reads. */
++#define BULK_PAYLOAD_SIZE 16384
 +
 +/* Terminal and Unit IDs */
 +#define INPUT_TERMINAL  0x1
@@ -889,7 +889,8 @@ index 0000000000..efc89100e7
 +    USBVideoState *s = USB_VIDEO(dev);
 +    USBBus *bus = usb_bus_from_device(dev);
 +    QEMUIOVector *iov = p->combined ? &p->combined->iov : &p->iov;
-+    size_t payload_length, packet_with_header_length;
++    size_t payload_length, remaining;
++    bool start = s->bulk_used == 0;
 +    VideoFrameChunk frame_chunk;
 +    Error *err = NULL;
 +    int rc;
@@ -900,12 +901,12 @@ index 0000000000..efc89100e7
 +        .bHeaderLength = 2
 +    };
 +
-+    packet_with_header_length = p->actual_length + header.bHeaderLength;
-+    if (packet_with_header_length >= iov->size) {
++    size_t overhead = start ? header.bHeaderLength : 0;
++    if (p->actual_length + overhead >= iov->size) {
 +        p->status = USB_RET_STALL;
 +        return;
 +    }
-+    payload_length = iov->size - packet_with_header_length;
++    payload_length = iov->size - p->actual_length - overhead;
 +
 +    if (s->bulk_idle) {
 +        /* Probe and commit alone are not camera demand. */
@@ -915,7 +916,14 @@ index 0000000000..efc89100e7
 +            return;
 +        }
 +        timer_mod(s->bulk_idle, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
-+        payload_length = MIN(payload_length, BULK_PAYLOAD_SIZE - header.bHeaderLength);
++        if (s->bulk_zlp) {
++            /* A short payload that exactly filled the previous host read
++             * needs a zero-length packet before the next UVC header. */
++            s->bulk_zlp = false;
++            p->status = USB_RET_SUCCESS;
++            return;
++        }
++        payload_length = MIN(payload_length, BULK_PAYLOAD_SIZE - s->bulk_used - overhead);
 +    } else if (s->altset != ALTSET_STREAMING) {
 +        p->status = USB_RET_NAK;
 +        return;
@@ -938,15 +946,30 @@ index 0000000000..efc89100e7
 +        return;
 +    }
 +
-+    if (qemu_videodev_current_frame_length(s->video) == 0) {
-+
++    remaining = qemu_videodev_current_frame_length(s->video);
++    if (start) {
++        /* Announce EOF on the first read of the last payload, not on a
++         * continuation. Continuations are pure JPEG bytes. */
++        if (!remaining || (s->bulk_idle &&
++            remaining <= BULK_PAYLOAD_SIZE - overhead - frame_chunk.size)) {
++            header.bmHeaderInfo |= PAYLOAD_HEADER_EOF;
++        }
++        usb_packet_copy(p, &header, header.bHeaderLength);
++    }
++    usb_packet_copy(p, frame_chunk.data, frame_chunk.size);
++    if (s->bulk_idle) {
++        s->bulk_used += overhead + frame_chunk.size;
++        s->bulk_zlp = !remaining && s->bulk_used < BULK_PAYLOAD_SIZE &&
++                      p->actual_length == iov->size &&
++                      p->actual_length % p->ep->max_packet_size == 0;
++        if (!remaining || s->bulk_used == BULK_PAYLOAD_SIZE) {
++            s->bulk_used = 0;
++        }
++    }
++    if (!remaining) {
 +        trace_usb_video_uvc_frame(dev->addr);
-+        header.bmHeaderInfo |= PAYLOAD_HEADER_EOF;
 +        s->fid = !s->fid;
 +    }
-+
-+    usb_packet_copy(p, &header, header.bHeaderLength);
-+    usb_packet_copy(p, frame_chunk.data, frame_chunk.size);
 +    qemu_videodev_read_frame_done(s->video, NULL);
 +
 +    p->status = USB_RET_SUCCESS;
@@ -1375,6 +1398,8 @@ index 0000000000..efc89100e7
 +        break;
 +    }
 +
++    s->bulk_used = 0;
++    s->bulk_zlp = false;
 +    s->altset = altset;
 +}
 +
@@ -3070,7 +3095,7 @@ new file mode 100644
 index 0000000000..e0bc9612d9
 --- /dev/null
 +++ b/video/v4l2.c
-@@ -0,0 +1,936 @@
+@@ -0,0 +1,957 @@
 +#include "qemu/osdep.h"
 +#include "qapi/error.h"
 +#include "qapi/qmp/qerror.h"
@@ -3933,9 +3958,30 @@ index 0000000000..e0bc9612d9
 +        g_free(new_frame);
 +        return;
 +    }
++    if (vd->bulk) {
++        /* The JPEG owns its bytes. Do not tie the source slot to USB
++         * completion, which can be delayed by the guest scheduler. */
++        if (video_v4l2_qbuf(vd, index) < 0) {
++            video_v4l2_jpeg_free(meta->jpeg);
++            g_free(new_frame);
++            return;
++        }
++        meta->index = -1;
++    }
 +#endif
 +
 +    qemu_mutex_lock(&vd->frames.lock);
++#ifdef OMVM_CAMERA_JPEG
++    if (vd->bulk && !QSIMPLEQ_EMPTY(&vd->frames.queue)) {
++        /* Keep the in-flight JPEG intact, but only one waiting picture. */
++        VideoFrame *old = QSIMPLEQ_FIRST(&vd->frames.queue);
++        V4l2VideoFrameMetaData *stale = (V4l2VideoFrameMetaData *)old->meta;
++        QSIMPLEQ_REMOVE_HEAD(&vd->frames.queue, next);
++        qatomic_dec(&vd->frames.total);
++        video_v4l2_jpeg_free(stale->jpeg);
++        g_free(old);
++    }
++#endif
 +    QSIMPLEQ_INSERT_TAIL(&vd->frames.queue, new_frame, next);
 +    qatomic_inc(&vd->frames.total);
 +    qemu_mutex_unlock(&vd->frames.lock);
@@ -3949,7 +3995,7 @@ index 0000000000..e0bc9612d9
 +{
 +    V4l2VideoFrameMetaData *meta = (V4l2VideoFrameMetaData*) vd->current_frame->meta;
 +
-+    if (video_v4l2_qbuf(vd, meta->index) < 0) {
++    if (meta->index >= 0 && video_v4l2_qbuf(vd, meta->index) < 0) {
 +
 +        vd_error_setg(vd, errp, "VIDIOC_QBUF: %s", strerror(errno));
 +        return VIDEODEV_RC_ERROR;
