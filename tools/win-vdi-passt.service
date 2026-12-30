@@ -1,0 +1,13 @@
+[Unit]
+Description=Passt user-mode networking for win-vdi (10.0.2.15/24, MTU 1500, SSH 127.0.0.1:49222)
+After=default.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/rm -f /run/user/%U/win-vdi-passt.sock
+ExecStart=/usr/local/libexec/occ-vpn/passt --foreground --address 10.0.2.15 --netmask 24 --gateway 10.0.2.2 --mtu 1500 --tcp-ports 127.0.0.1/49222:49222 --udp-ports none --socket /run/user/%U/win-vdi-passt.sock
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

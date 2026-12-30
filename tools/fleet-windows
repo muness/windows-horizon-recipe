@@ -486,6 +486,29 @@ def boot_devices(root, args):
         occ_nic(devices, cmd, emulator)
 
 
+def attach_passt_net(root, net_sock):
+    """Replace the inactive SLIRP user NIC with a passt Unix stream socket when active."""
+    if not net_sock.is_socket():
+        return
+    devices = root.find('devices')
+    iface = devices.find("interface[@type='user']") if devices is not None else None
+    if iface is None:
+        return
+    mac_el = iface.find('mac')
+    mac = mac_el.get('address') if mac_el is not None else '52:54:00:b8:ea:18'
+    addr_el = iface.find('address')
+    bus = f"pci.{int(addr_el.get('bus'), 16)}" if addr_el is not None and addr_el.get('bus') else 'pci.1'
+    devices.remove(iface)
+    cmd_el = root.find(Q + 'commandline')
+    if cmd_el is None:
+        cmd_el = ET.SubElement(root, Q + 'commandline')
+    netdev = {'type': 'stream', 'id': 'hostnet0', 'server': False, 'reconnect-ms': 1000,
+              'addr': {'type': 'unix', 'path': str(net_sock)}}
+    nic = {'driver': 'virtio-net-pci', 'netdev': 'hostnet0', 'mac': mac, 'bus': bus, 'addr': '0x0'}
+    for value in ('-netdev', json.dumps(netdev), '-device', json.dumps(nic)):
+        ET.SubElement(cmd_el, Q + 'arg', value=value)
+
+
 def start(conn, libvirt, args):
     guest = conn.lookupByUUIDString(args.uuid)
     if guest.name() != args.domain or guest.hasManagedSaveImage(0) or guest.autostart():
@@ -515,6 +538,8 @@ def start(conn, libvirt, args):
             if not stat.S_ISCHR(info.st_mode) or os.major(info.st_rdev) != 81 or info.st_rdev != args.rdev:
                 raise ValueError('Camera pin mismatch')
         boot_devices(root, args)
+        if not args.install:
+            attach_passt_net(root, Path(f'/run/user/{os.getuid()}/win-vdi-passt.sock'))
         conn.createXML(ET.tostring(root, encoding='unicode'), libvirt.VIR_DOMAIN_START_VALIDATE)
     finally:
         if pin is not None:

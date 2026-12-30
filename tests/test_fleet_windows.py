@@ -505,3 +505,14 @@ class FleetWindows(unittest.TestCase):
         self.start.blurcam = '/dev/video10'
         with patch.object(fw, 'output', return_value='usb-tablet'), self.assertRaisesRegex(ValueError, 'usb-video'):
             fw.boot_devices(self.root, self.start)
+
+    def test_attach_passt_net_replaces_user_interface_when_socket_exists(self):
+        sock = self.pool / 'win-vdi-passt.sock'
+        with patch.object(Path, 'is_socket', return_value=True):
+            fw.attach_passt_net(self.root, sock)
+        self.assertIsNone(self.root.find("devices/interface[@type='user']"))
+        args = [el.get('value') for el in self.root.findall(f'{fw.Q}commandline/{fw.Q}arg')][-4:]
+        self.assertEqual(args[0], '-netdev')
+        self.assertEqual(json.loads(args[1])['addr']['path'], str(sock))
+        self.assertEqual(args[2], '-device')
+        self.assertEqual(json.loads(args[3])['driver'], 'virtio-net-pci')
